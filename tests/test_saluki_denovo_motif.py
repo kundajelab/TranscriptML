@@ -6,6 +6,7 @@ import warnings
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 from tangermeme.deep_lift_shap import deep_lift_shap
 
 from transcriptml.data.bundle import DatasetBundle
@@ -19,19 +20,18 @@ from transcriptml.interpret.deep_shap import (
     evaluate_references,
 )
 from transcriptml.interpret.predictor import Predictor
+from transcriptml.training.losses import RegressionMSELoss
 from transcriptml.models.registry import (
-    build_model,
     count_model_parameters,
     load_checkpoint,
     model_default_params,
-    save_checkpoint,
 )
 from transcriptml.models.saluki_denovo_motif import (
     DeNovoMotifScannerBranch,
     SalukiDeNovoMotif,
-    SalukiDeNovoMotifConfig,
+    _FusedZeroMeanConv1d,
 )
-from transcriptml.training.optim import build_optimizer
+from transcriptml.training.optim import build_optimizer, build_scheduler
 from transcriptml.training.trainer import TrainConfig, train_model
 
 
@@ -61,36 +61,58 @@ def test_registry_defaults_and_100_percent_trainable_parameters():
     assert defaults["seq_depth"] == 6
     assert defaults["filters"] == 64
     assert defaults["num_layers"] == 5
-    assert defaults["scanner_type"] == "compositional_2layer"
-    assert defaults["compartment_mode"] == "utr3"
-    assert defaults["gate_mode"] == "cross_trunk"
-    assert defaults["motif_channels"] == 128
-    assert defaults["trunk_aux_weight"] == pytest.approx(0.30)
+    assert defaults["gate_mode"] == "none"
+    assert defaults["motif_channels"] == 64
+    assert defaults["stem_kernels"] == [5, 7, 9]
+    assert defaults["compose_kernel_size"] == 3
+    assert defaults["context_dilation"] == 0
+    assert defaults["decouple_trunk_grad"] is True
+    assert "num_tasks" not in defaults
+    assert "feature_decorr_weight" not in defaults
 
     counts = count_model_parameters("saluki_denovo_motif")
     assert counts["non_trainable_params"] == 0
     assert counts["trainable_params"] == counts["total_params"]
 
 
-@pytest.mark.parametrize("scanner_type", ["compositional_2layer", "single_layer_pwm", "unconstrained_dense"])
-@pytest.mark.parametrize("gate_mode", ["none", "pos_local", "cross_trunk"])
-def test_variants_forward_backward_and_trunk_parity(scanner_type: str, gate_mode: str):
+def test_fused_zero_mean_conv_matches_per_bank_convs_exactly():
+    torch.manual_seed(7)
+    fused = _FusedZeroMeanConv1d(4, 17, (5, 7, 9))
+    x = torch.randn(3, 4, 73)
+    y_fused = fused(x)
+
+    parts = [
+        F.conv1d(x, w, padding=int(w.shape[-1]) // 2)
+        for w in fused.effective_bank_weights()
+    ]
+    y_ref = torch.cat(parts, dim=1)
+    torch.testing.assert_close(y_fused, y_ref, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("gate_mode", ["none", "minimal", "pos_local"])
+@pytest.mark.parametrize("context_dilation", [0, 4])
+def test_variants_forward_backward_and_stateless_no_graph_leak(
+    gate_mode: str,
+    context_dilation: int,
+):
     torch.manual_seed(13)
     model = SalukiDeNovoMotif(
         filters=8,
         kernel_size=3,
         num_layers=2,
+        gate_mode=gate_mode,
         motif_channels=12,
         stem_kernels=(5, 7),
         compose_kernel_size=3,
+        context_dilation=context_dilation,
+        context_kernel_size=5,
         gate_hidden_dim=8,
-        trunk_context_dim=4,
-        trunk_upstream_bins=3,
-        motif_hidden_dim=6,
-        scanner_type=scanner_type,
-        gate_mode=gate_mode,
         augment_shift=2,
     )
+    # Give pw_conv nonzero weights when context_dilation > 0 so all layers carry grad on step 1
+    if model.motif_branch.context_block is not None:
+        with torch.no_grad():
+            model.motif_branch.context_block.pw_conv.weight.normal_(0.0, 0.1)
 
     seq1 = "AAACCCAUGGCUGAAUAAGGGCUACCUCAAAUUUCCCGGGAAAUUU"
     seq2 = "AAACCCAUGGCUGAAUAAUGUAAAUAUUAUUUAUUCCCGGGAAAUU"
@@ -109,54 +131,83 @@ def test_variants_forward_backward_and_trunk_parity(scanner_type: str, gate_mode
     assert out_bcl.shape == (2,)
     torch.testing.assert_close(out_bcl, out_blc)
 
-    # Verify _forward_trunk_with_spatial matches SalukiExact.forward bit-for-bit
-    with torch.no_grad():
-        y_trunk_spatial, z_pyr, gru_spatial = model._forward_trunk_with_spatial(x)
-        y_trunk_direct = model.trunk(x)
-        torch.testing.assert_close(y_trunk_spatial, y_trunk_direct)
-        assert z_pyr.shape[1] == 8
-        assert gru_spatial.shape == z_pyr.shape
-
-    # Verify backward pass populates gradients in all trainable parameters
+    # Standalone train() call must NOT cache any tensors on self or motif_branch
     model.train()
-    pred = model(x)
-    loss = ((pred - torch.tensor([1.0, -1.0])) ** 2).mean() + model.regularization_loss()
+    pred_standalone = model(x)
+    for obj in (model, model.motif_branch):
+        for attr_name, attr_val in obj.__dict__.items():
+            if not attr_name.startswith("_"):
+                assert not isinstance(attr_val, torch.Tensor), f"Unexpected tensor attr {attr_name}"
+            elif attr_name not in {"_buffers", "_parameters", "_modules"}:
+                assert not isinstance(attr_val, torch.Tensor), f"Leaked cached tensor {attr_name}"
+
+    loss = ((pred_standalone - torch.tensor([1.0, -1.0])) ** 2).mean() + model.regularization_loss()
     loss.backward()
     for name, param in model.named_parameters():
         assert param.grad is not None, f"Missing gradient on {name}"
 
 
-def test_utr3_compartment_isolation_and_noncoding_handling():
+@pytest.mark.parametrize("gate_mode", ["none", "minimal", "pos_local"])
+@pytest.mark.parametrize("context_dilation", [0, 4])
+def test_utr3_cropping_padding_invariance_and_batch_invariance(
+    gate_mode: str,
+    context_dilation: int,
+):
     torch.manual_seed(21)
     branch = DeNovoMotifScannerBranch(
-        scanner_type="compositional_2layer",
-        compartment_mode="utr3",
-        gate_mode="pos_local",
+        gate_mode=gate_mode,
         motif_channels=12,
         stem_kernels=(5, 7),
         compose_kernel_size=3,
+        context_dilation=context_dilation,
+        context_kernel_size=5,
+        scanner_dropout=0.0,
+        motif_feat_dropout=0.0,
+        min_threshold=0.10,
+        init_threshold=0.20,
         gate_hidden_dim=8,
-        motif_hidden_dim=6,
     ).eval()
+    with torch.no_grad():
+        branch.linear_skip.weight.normal_(0.0, 0.3)
+        if branch.context_block is not None:
+            branch.context_block.pw_conv.weight.normal_(0.0, 0.2)
 
-    # Identical 3' UTR (positions 18..40), different 5' UTR & CDS bases -> identical 3' UTR branch output!
+    # 1. Identical 3' UTR, different 5' UTR & CDS bases -> identical output
     seq_a = "AAAAUGGCUGAAUAAGGGCUACCUCAAAUUUGGGCCCAAA"
     seq_b = "CCCAUGCUACCUUAAGGGCUACCUCAAAUUUGGGCCCAAA"
     assert seq_a[15:] == seq_b[15:]
     codons = [3, 6, 9, 12]  # cds_end = 15
-    xa = _encode_saluki6(seq_a, codons, [6], 64)
-    xb = _encode_saluki6(seq_b, codons, [6], 64)
+    xa_64 = _encode_saluki6(seq_a, codons, [6, 22], 64)
+    xb_64 = _encode_saluki6(seq_b, codons, [6, 22], 64)
+    xa_512 = _encode_saluki6(seq_a, codons, [6, 22], 512)
     x_noncoding = _encode_saluki6(seq_a, [], [], 64)
 
+    # Long sequence with much longer CDS & 3' UTR to test mixed-length batch cropping
+    seq_long = "AAAGGG" + ("AUGGCUGAA" * 8) + "UAA" + ("GGGCUACCUCAAAUUUUGUAAAUAUUAUUUAUU" * 6)
+    codons_long = list(range(6, 6 + 72 + 1, 3))
+    x_long_600 = _encode_saluki6(seq_long, codons_long, [18, 95], 600)
+    xa_600 = _encode_saluki6(seq_a, codons, [6, 22], 600)
+
     with torch.no_grad():
-        fa = branch.forward_features(xa.unsqueeze(0))
-        fb = branch.forward_features(xb.unsqueeze(0))
-        fnc = branch.forward_features(x_noncoding.unsqueeze(0))
-    torch.testing.assert_close(fa, fb)
-    assert float(fnc.abs().max().item()) == pytest.approx(0.0, abs=1e-7)
+        fa_64 = branch(xa_64.unsqueeze(0))
+        fb_64 = branch(xb_64.unsqueeze(0))
+        fa_512 = branch(xa_512.unsqueeze(0))
+        flong_600 = branch(x_long_600.unsqueeze(0))
+        f_batched = branch(torch.stack([xa_600, x_long_600], dim=0))
+        # Also verify B=20, L=600 sorted micro-bucketing matches unbucketed execution bit-for-bit
+        big_batch = torch.stack([xa_600 if i % 3 else x_long_600 for i in range(20)], dim=0)
+        feats_bucketed = branch.forward_features(big_batch)
+        feats_unbucketed = branch._forward_features_chunk(big_batch)
+        fnc_feat = branch.forward_features(x_noncoding.unsqueeze(0))
+
+    torch.testing.assert_close(fa_64, fb_64, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(fa_64, fa_512, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(f_batched, torch.cat([fa_64, flong_600], dim=0), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(feats_bucketed, feats_unbucketed, atol=1e-6, rtol=1e-5)
+    assert float(fnc_feat.abs().max().item()) == pytest.approx(0.0, abs=1e-7)
 
 
-def test_trainer_integration_checkpoint_and_multitask_slice(tmp_path: Path):
+def test_trainer_integration_stateless_loss_and_proportional_cosine_eta_min(tmp_path: Path):
     torch.manual_seed(31)
     X = np.stack(
         [
@@ -182,53 +233,60 @@ def test_trainer_integration_checkpoint_and_multitask_slice(tmp_path: Path):
                 "filters": 8,
                 "kernel_size": 3,
                 "num_layers": 1,
+                "gate_mode": "minimal",
                 "motif_channels": 8,
                 "stem_kernels": [5, 7],
                 "compose_kernel_size": 3,
                 "gate_hidden_dim": 6,
-                "trunk_context_dim": 4,
-                "trunk_upstream_bins": 3,
-                "motif_hidden_dim": 4,
+                "motif_lr_mult": 2.5,
+                "warmup_start_epoch": 0,
+                "warmup_end_epoch": 0,
             },
         },
         batch_size=4,
-        epochs=2,
+        epochs=4,
         learning_rate=1e-3,
+        lr_scheduler={"name": "warmup_cosine", "warmup_epochs": 1, "start_factor": 0.2, "eta_min": 1e-5},
         device="cpu",
         progress=False,
     )
     result = train_model(bundle, cfg)
     best_ckpt = tmp_path / "run" / "best.pt"
     assert best_ckpt.exists()
-    assert result["summary"]["epochs_run"] == 2
+    assert result["summary"]["epochs_run"] == 4
     loaded, _ = load_checkpoint(best_ckpt)
     assert isinstance(loaded, SalukiDeNovoMotif)
 
-    # Verify optimizer parameter groups
-    opt, _ = build_optimizer(loaded, cfg)
-    assert len(opt.param_groups) == 2
+    # Verify proportional eta_min scaling across both cosine and warmup_cosine when motif_lr_mult != 1.0
+    for sched_cfg in [
+        {"name": "cosine", "T_max": 5, "eta_min": 1e-5},
+        {"name": "warmup_cosine", "warmup_epochs": 2, "start_factor": 0.2, "T_max": 5, "eta_min": 1e-5},
+    ]:
+        opt, _ = build_optimizer(loaded, cfg)
+        sb = build_scheduler(opt, sched_cfg, epochs=5)
+        for _ in range(5):
+            opt.step()
+            sb.step_epoch()
+        assert opt.param_groups[0]["lr"] == pytest.approx(1e-5, rel=1e-5)
+        assert opt.param_groups[1]["lr"] == pytest.approx(2.5e-5, rel=1e-5)
 
-    # Verify multi-task -> single-task slice exact equivalence
-    mt_params = dict(cfg.model["params"])
-    mt_params["num_tasks"] = 3
-    mt_model = SalukiDeNovoMotif(**mt_params).eval()
-    x_t = torch.as_tensor(X[:3], dtype=torch.float32)
-    with torch.no_grad():
-        mt_out = mt_model(x_t)
-    assert mt_out.shape == (3, 3)
-
-    for task_idx in range(3):
-        st_model = SalukiDeNovoMotif(**cfg.model["params"]).eval()
-        st_model.load_state_dict(mt_model.export_single_task_state_dict(task_idx), strict=True)
-        with torch.no_grad():
-            st_out = st_model(x_t)
-        torch.testing.assert_close(st_out, mt_out[:, task_idx], atol=1e-6, rtol=1e-5)
+    # Verify compute_training_loss decouples y_motif gradient from trunk while training both streams
+    loss_fn = RegressionMSELoss()
+    loaded.train(True)
+    loaded.zero_grad(set_to_none=True)
+    xb = torch.as_tensor(X[:4], dtype=torch.float32)
+    yb = torch.as_tensor(y[:4], dtype=torch.float32)
+    yhat, loss_out, _ = loaded.compute_training_loss(xb, yb, loss_fn, {})
+    loss_out.loss.backward()
+    assert loaded.trunk.conv0.weight.grad is None
+    assert loaded.motif_branch.stem_conv.weights[0].grad is not None
 
 
-@pytest.mark.parametrize("gate_mode", ["none", "pos_local", "cross_trunk"])
-@pytest.mark.parametrize("scanner_type", ["compositional_2layer", "single_layer_pwm"])
+@pytest.mark.parametrize("gate_mode", ["none", "minimal", "pos_local"])
+@pytest.mark.parametrize("context_dilation", [0, 4])
 def test_tangermeme_deep_shap_conservation_shuffle_and_zero_baselines(
-    gate_mode: str, scanner_type: str
+    gate_mode: str,
+    context_dilation: int,
 ):
     torch.manual_seed(47)
     model = SalukiDeNovoMotif(
@@ -237,26 +295,29 @@ def test_tangermeme_deep_shap_conservation_shuffle_and_zero_baselines(
         num_layers=2,
         dropout=0.0,
         augment_shift=0,
-        scanner_type=scanner_type,
-        compartment_mode="utr3",
         gate_mode=gate_mode,
         motif_channels=8,
         stem_kernels=(5, 7),
         compose_kernel_size=3,
+        context_dilation=context_dilation,
+        context_kernel_size=5,
         scanner_dropout=0.0,
-        min_threshold=0.20,
-        init_threshold=0.30,
+        motif_feat_dropout=0.0,
+        min_threshold=0.15,
+        init_threshold=0.25,
         gate_hidden_dim=6,
-        trunk_context_dim=4,
-        trunk_upstream_bins=3,
-        motif_hidden_dim=6,
-        motif_head_dropout=0.0,
+        warmup_start_epoch=0,
+        warmup_end_epoch=0,
     ).eval()
     with torch.no_grad():
         model.motif_branch.linear_skip.weight.normal_(mean=0.0, std=0.4)
+        if model.motif_branch.context_block is not None:
+            model.motif_branch.context_block.pw_conv.weight.normal_(mean=0.0, std=0.25)
+        if model.motif_branch.gate_conv2 is not None:
+            model.motif_branch.gate_conv2.weight.normal_(mean=0.0, std=0.35)
 
     seq = "AAACCCAUGGCUGAAUAAGGGCUACCUCAAAUUUCCCGGGAAAUUU"
-    x = _encode_saluki6(seq, [6, 9, 12, 15], [9, 24], 64).unsqueeze(0).numpy().astype(np.int8)
+    x = _encode_saluki6(seq, [6, 9, 12, 15], [9, 24], 96).unsqueeze(0).numpy().astype(np.int8)
 
     adapted = _adapt_attribution_model(model).eval()
     x_f32 = torch.tensor(x, dtype=torch.float32)
@@ -286,13 +347,13 @@ def test_tangermeme_deep_shap_conservation_shuffle_and_zero_baselines(
             attribution_batch_size=2,
             ig_points=8,
             max_ig_points=32,
-            convergence_atol=1e-3,
+            convergence_atol=1e-4,
             convergence_rtol=0.01,
             progress=False,
         )
     diag = evaluation.diagnostics[0]
     assert diag.convergence_pass is True, f"Conservation error: {diag.convergence_absolute_error}"
-    assert diag.convergence_absolute_error is not None and diag.convergence_absolute_error < 1e-3
+    assert diag.convergence_absolute_error is not None and diag.convergence_absolute_error < 1e-5
     assert result.unresolved_convergence_indices.size == 0
     assert not any("treated as linear" in str(w.message) for w in caught)
 
@@ -305,12 +366,35 @@ def test_tangermeme_deep_shap_conservation_shuffle_and_zero_baselines(
         def forward(self, bases: torch.Tensor, ann: torch.Tensor) -> torch.Tensor:
             return self.inner(torch.cat([bases, ann], dim=1)).unsqueeze(-1)
 
-    wrapper = _ZeroBaselineWrapper(adapted).eval()
-    ops = _local_ig_operations(wrapper, 16)
+    # 2a. Exact (< 1e-5) zero-baseline conservation on the 3' UTR motif branch itself
+    branch_wrapper = _ZeroBaselineWrapper(adapted.motif_branch).eval()
+    branch_ops = _local_ig_operations(branch_wrapper, 16)
     bases_obs = x_f32[:, :4].contiguous()
     ann_obs = x_f32[:, 4:].contiguous()
     bases_zero_ref = torch.zeros((1, 1, 4, x.shape[-1]), dtype=torch.float32)
 
+    with warnings.catch_warnings(record=True) as branch_caught:
+        warnings.simplefilter("always")
+        attr_branch_zero = deep_lift_shap(
+            branch_wrapper,
+            bases_obs,
+            args=(ann_obs,),
+            references=bases_zero_ref,
+            hypothetical=False,
+            additional_nonlinear_ops=branch_ops or None,
+            only_warn=True,
+            dtype=torch.float32,
+            device="cpu",
+            verbose=False,
+        )
+    assert not any("treated as linear" in str(w.message) for w in branch_caught)
+    with torch.no_grad():
+        dy_branch = (branch_wrapper(bases_obs, ann_obs) - branch_wrapper(bases_zero_ref[0], ann_obs)).item()
+    assert float(attr_branch_zero.sum().item()) == pytest.approx(dy_branch, abs=1e-5)
+
+    # 2b. Full dual-stream model (Saluki GRU + 3' UTR branch) zero-baseline conservation (< 1e-3)
+    wrapper = _ZeroBaselineWrapper(adapted).eval()
+    ops = _local_ig_operations(wrapper, 32)
     with warnings.catch_warnings(record=True) as zero_caught:
         warnings.simplefilter("always")
         attr_zero = deep_lift_shap(
@@ -329,10 +413,10 @@ def test_tangermeme_deep_shap_conservation_shuffle_and_zero_baselines(
     with torch.no_grad():
         y_obs = wrapper(bases_obs, ann_obs).item()
         y_zero = wrapper(bases_zero_ref[0], ann_obs).item()
-    assert float(attr_zero.sum().item()) == pytest.approx(y_obs - y_zero, abs=1e-3)
+    assert float(attr_zero.sum().item()) == pytest.approx(y_obs - y_zero, abs=1e-4)
 
 
-def test_compact_sum_linear_warmup_and_deepshap():
+def test_warmup_schedule_and_sum_only_pool():
     torch.manual_seed(59)
     model = SalukiDeNovoMotif(
         filters=6,
@@ -340,198 +424,18 @@ def test_compact_sum_linear_warmup_and_deepshap():
         num_layers=2,
         dropout=0.0,
         augment_shift=0,
-        scanner_type="compositional_2layer",
-        compartment_mode="utr3",
-        gate_mode="cross_trunk",
+        gate_mode="none",
         motif_channels=8,
-        stem_kernels=(7, 9),
-        compose_kernel_size=1,
+        stem_kernels=(7,),
+        compose_kernel_size=3,
         pool_mode="sum",
-        readout_mode="linear",
-        min_threshold=0.20,
-        init_threshold=0.35,
-        gate_hidden_dim=6,
-        trunk_context_dim=4,
-        trunk_upstream_bins=3,
         warmup_start_epoch=2,
         warmup_end_epoch=6,
-        num_tasks=2,
     )
-    assert model.motif_branch.mlp is None
     assert model.motif_branch.in_features == 9
-
     model.set_training_epoch(1)
     assert float(model.branch_scale.item()) == pytest.approx(0.0)
     model.set_training_epoch(4)
-    assert 0.45 < float(model.branch_scale.item()) < 0.55
+    assert float(model.branch_scale.item()) == pytest.approx(0.5)
     model.set_training_epoch(6)
     assert float(model.branch_scale.item()) == pytest.approx(1.0)
-
-    # Slice multi-task linear-only model to single-task and verify legacy state_dict fallback
-    model.set_training_epoch(4)
-    st = SalukiDeNovoMotif(
-        filters=6,
-        kernel_size=3,
-        num_layers=2,
-        dropout=0.0,
-        augment_shift=0,
-        motif_channels=8,
-        stem_kernels=(7, 9),
-        compose_kernel_size=1,
-        pool_mode="sum",
-        readout_mode="linear",
-        min_threshold=0.20,
-        init_threshold=0.35,
-        gate_hidden_dim=6,
-        trunk_context_dim=4,
-        trunk_upstream_bins=3,
-        num_tasks=1,
-    ).eval()
-    sliced = model.export_single_task_state_dict(1)
-    st.load_state_dict(sliced, strict=True)
-    assert float(st.branch_scale.item()) == pytest.approx(0.5)
-
-    seq = "AAACCCAUGGCUGAAUAAGGGCUACCUCAAAUUUCCCGGGAAAUUU"
-    x = _encode_saluki6(seq, [6, 9, 12, 15], [9, 24], 64).unsqueeze(0).numpy().astype(np.int8)
-    with torch.no_grad():
-        st.motif_branch.linear_skip.weight.normal_(0.0, 0.5)
-    predictor = Predictor(st, device="cpu", batch_size=2)
-    gen = ReferenceGenerator(ReferenceConfig(strategy="3utr-mono", n_references=3, seed=5), schema="saluki6")
-    ev = evaluate_references(x, _TargetPredictor(predictor, target=0, batch_size=2), gen, confidence_threshold=0.0, progress=False)
-    res = compute_deep_shap_attributions(x, predictor, gen, ev, ig_points=8, max_ig_points=16, progress=False)
-    assert ev.diagnostics[0].convergence_pass is True
-    assert res.unresolved_convergence_indices.size == 0
-
-
-def test_detach_trunk_gate_blocks_train_grad_and_preserves_deepshap():
-    torch.manual_seed(71)
-    model = SalukiDeNovoMotif(
-        filters=6,
-        kernel_size=3,
-        num_layers=2,
-        dropout=0.0,
-        augment_shift=0,
-        gate_mode="cross_trunk",
-        detach_trunk_gate=True,
-        motif_channels=8,
-        stem_kernels=(7, 9),
-        compose_kernel_size=1,
-        pool_mode="sum_max",
-        readout_mode="linear",
-        min_threshold=0.20,
-        init_threshold=0.35,
-        gate_hidden_dim=6,
-        trunk_context_dim=4,
-        trunk_upstream_bins=3,
-    )
-    with torch.no_grad():
-        model.motif_branch.linear_skip.weight.normal_(0.0, 0.5)
-        model.motif_branch.gate_conv2.weight.normal_(0.0, 0.5)
-
-    seq = "AAACCCAUGGCUGAAUAAGGGCUACCUCAAAUUUCCCGGGAAAUUU"
-    x_t = _encode_saluki6(seq, [6, 9, 12, 15], [9, 24], 64).unsqueeze(0)
-
-    # In train() mode, y_motif must NOT backpropagate into trunk conv0!
-    model.train(True)
-    model.zero_grad(set_to_none=True)
-    _, y_motif = model.forward_branches(x_t)
-    y_motif.sum().backward()
-    assert model.trunk.conv0.weight.grad is None
-    assert model.motif_branch.stem_convs[0].weight.grad is not None
-
-    # In eval() mode, DeepSHAP conservation must remain < 1e-3 exact!
-    model.eval()
-    x_np = x_t.numpy().astype(np.int8)
-    predictor = Predictor(model, device="cpu", batch_size=2)
-    gen = ReferenceGenerator(ReferenceConfig(strategy="3utr-mono", n_references=3, seed=11), schema="saluki6")
-    ev = evaluate_references(x_np, _TargetPredictor(predictor, target=0, batch_size=2), gen, confidence_threshold=0.0, progress=False)
-    res = compute_deep_shap_attributions(x_np, predictor, gen, ev, ig_points=8, max_ig_points=16, progress=False)
-    assert ev.diagnostics[0].convergence_pass is True
-    assert res.unresolved_convergence_indices.size == 0
-
-
-def test_decouple_trunk_grad_and_feat_dropout_exact_isolation_and_deepshap():
-    torch.manual_seed(83)
-    model = SalukiDeNovoMotif(
-        filters=6,
-        kernel_size=3,
-        num_layers=2,
-        dropout=0.0,
-        augment_shift=0,
-        gate_mode="pos_local",
-        motif_channels=8,
-        stem_kernels=(7, 9),
-        compose_kernel_size=1,
-        pool_mode="sum_max",
-        readout_mode="linear",
-        motif_feat_dropout=0.40,
-        decouple_trunk_grad=True,
-        warmup_start_epoch=1,
-        warmup_end_epoch=3,
-    )
-    with torch.no_grad():
-        model.motif_branch.linear_skip.weight.normal_(0.0, 0.5)
-
-    seq = "AAACCCAUGGCUGAAUAAGGGCUACCUCAAAUUUCCCGGGAAAUUU"
-    x_t = _encode_saluki6(seq, [6, 9, 12, 15], [9, 24], 64).unsqueeze(0)
-    y_t = torch.tensor([1.25], dtype=torch.float32)
-
-    # Verify main_loss alone does NOT touch trunk when decouple_trunk_grad=True, while aux_loss updates trunk cleanly
-    model.set_training_epoch(3)
-    model.train(True)
-    model.zero_grad(set_to_none=True)
-    y_hat = model(x_t)
-    main_mse = ((y_hat - y_t) ** 2).mean()
-    main_mse.backward(retain_graph=True)
-    assert model.trunk.conv0.weight.grad is None
-    assert model.motif_branch.stem_convs[0].weight.grad is not None
-
-    # Now verify eval() DeepSHAP conservation with motif_feat_dropout=0.40 and decouple_trunk_grad=True
-    model.eval()
-    x_np = x_t.numpy().astype(np.int8)
-    predictor = Predictor(model, device="cpu", batch_size=2)
-    gen = ReferenceGenerator(ReferenceConfig(strategy="3utr-mono", n_references=3, seed=19), schema="saluki6")
-    ev = evaluate_references(x_np, _TargetPredictor(predictor, target=0, batch_size=2), gen, confidence_threshold=0.0, progress=False)
-    res = compute_deep_shap_attributions(x_np, predictor, gen, ev, ig_points=8, max_ig_points=16, progress=False)
-    assert ev.diagnostics[0].convergence_pass is True
-    assert res.unresolved_convergence_indices.size == 0
-
-
-def test_barlow_decorrelation_and_cross_bank_diversity_loss():
-    torch.manual_seed(97)
-    model = SalukiDeNovoMotif(
-        filters=6,
-        kernel_size=3,
-        num_layers=2,
-        dropout=0.0,
-        augment_shift=0,
-        gate_mode="pos_local",
-        motif_channels=12,
-        stem_kernels=(7, 7, 9),
-        compose_kernel_size=3,
-        pool_mode="sum_max",
-        readout_mode="linear",
-        decouple_trunk_grad=True,
-        diversity_weight=0.5,
-        feature_decorr_weight=1.5,
-        l2_readout_weight=0.01,
-    )
-    seqs = [
-        "AAACCCAUGGCUGAAUAAGGGCUACCUCAAAUUUCCCGGGAAAUUU",
-        "GGGAAAUUGGCUGAAUAACCCUUAUUUAUUAGGGCCCAAAUUUGGG",
-        "CCCUUUAUGGCUGAAUAAUUUGCACAAAGGGCCCUUUAAACCCGGG",
-        "UUUGGGAUGGCUGAAUAACAGUAUUCCCAAAGGGUUUCCCAAAGGG",
-        "AAAGGGCCCAUGGAAUAAGGGUGGUGCUAAAUUUCCCGGGAAAUUU",
-        "CCCGGGAAAUUGGAAUAAUGUAAAUAUUGGGCCCAAAUUUGGGCCC",
-    ]
-    xb = torch.stack([_encode_saluki6(s, [6, 9, 12], [9, 20], 64) for s in seqs], dim=0)
-    model.train(True)
-    y_hat = model(xb)
-    reg = model.regularization_loss()
-    assert reg.requires_grad and float(reg.item()) > 0.0
-    (y_hat.sum() + reg).backward()
-    assert model.motif_branch.compose_conv.weight.grad is not None
-
-
-
-

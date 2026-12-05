@@ -356,12 +356,14 @@ def _run_loader(
         if training:
             optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(training):
-            yhat = squeeze_prediction(model(xb)).reshape(-1)
-            loss_output = loss_fn(yhat, yb, auxb)
-            loss = loss_output.loss
+            if training and hasattr(model, "compute_training_loss"):
+                yhat_raw, loss_output, loss = model.compute_training_loss(xb, yb, loss_fn, auxb)
+                yhat = squeeze_prediction(yhat_raw).reshape(-1)
+            else:
+                yhat = squeeze_prediction(model(xb)).reshape(-1)
+                loss_output = loss_fn(yhat, yb, auxb)
+                loss = loss_output.loss
             if training:
-                if hasattr(model, "training_auxiliary_loss"):
-                    loss = loss + model.training_auxiliary_loss(yb, loss_fn, auxb)
                 loss.backward()
                 if gradient_clip_norm is not None and float(gradient_clip_norm) > 0:
                     if hasattr(model, "clip_gradients"):

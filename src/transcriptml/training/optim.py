@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Mapping
 
 import numpy as np
@@ -165,12 +166,50 @@ def build_scheduler(
             monitor=monitor,
         )
 
+    has_lr_mult = any(float(g.get("lr_mult", 1.0)) != 1.0 for g in optimizer.param_groups)
+
+    def _proportional_cosine_scheduler(
+        *,
+        t_max: int,
+        eta_min: float,
+        warmup_epochs: int = 0,
+        start_factor: float = 1.0,
+    ) -> torch.optim.lr_scheduler.LambdaLR:
+        lambdas = []
+        cos_span = max(int(t_max) - int(warmup_epochs), 1)
+        for group in optimizer.param_groups:
+            mult = float(group.get("lr_mult", 1.0))
+            init_lr = float(group["lr"])
+            min_factor = (float(eta_min) * mult / init_lr) if init_lr > 0.0 else 0.0
+
+            def _lr_fn(
+                step: int,
+                *,
+                _w: int = int(warmup_epochs),
+                _sf: float = float(start_factor),
+                _mf: float = float(min_factor),
+                _cs: int = cos_span,
+            ) -> float:
+                if _w > 0 and step < _w:
+                    return _sf + (1.0 - _sf) * (float(step) / float(_w))
+                progress = min(max(float(step - _w) / float(_cs), 0.0), 1.0)
+                return _mf + 0.5 * (1.0 - _mf) * (1.0 + math.cos(math.pi * progress))
+
+            lambdas.append(_lr_fn)
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambdas)
+
     if name in {"cosine", "cosine_annealing"}:
         if "min_lr" in params and "eta_min" not in params:
             params["eta_min"] = float(params.pop("min_lr"))
         params.setdefault("T_max", total_epochs)
         params["T_max"] = max(int(params["T_max"]), 1)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, **params)
+        if has_lr_mult:
+            scheduler: Any = _proportional_cosine_scheduler(
+                t_max=params["T_max"],
+                eta_min=float(params.get("eta_min", 0.0)),
+            )
+        else:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, **params)
         return SchedulerBundle(
             scheduler=scheduler,
             config={"name": "cosine", "params": params},
@@ -195,18 +234,25 @@ def build_scheduler(
         eta_min = float(params.get("eta_min", params.get("min_lr", 0.0)))
         t_max = max(int(params.get("T_max", total_epochs)), 1)
 
-        if warmup_epochs == 0:
-            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                optimizer,
-                T_max=t_max,
-                eta_min=eta_min,
-            )
-        elif warmup_epochs >= t_max:
+        if warmup_epochs >= t_max:
             scheduler = torch.optim.lr_scheduler.LinearLR(
                 optimizer,
                 start_factor=start_factor,
                 end_factor=1.0,
                 total_iters=max(warmup_epochs, 1),
+            )
+        elif has_lr_mult:
+            scheduler = _proportional_cosine_scheduler(
+                t_max=t_max,
+                eta_min=eta_min,
+                warmup_epochs=warmup_epochs,
+                start_factor=start_factor,
+            )
+        elif warmup_epochs == 0:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=t_max,
+                eta_min=eta_min,
             )
         else:
             warmup = torch.optim.lr_scheduler.LinearLR(
