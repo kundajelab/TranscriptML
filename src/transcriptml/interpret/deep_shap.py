@@ -64,6 +64,7 @@ from transcriptml.models.saluki_cnn import (
     _SalukiFeatureEncoder,
     _SmallCNNFeatureEncoder,
 )
+from transcriptml.models.saluki_utr3_motif import SalukiUTR3Motif
 from transcriptml.models.universe import ConvolutionUniverse
 from transcriptml.progress import ProgressReporter, log_progress
 
@@ -1177,6 +1178,19 @@ class _ConvolutionUniverseAttributionModel(torch.nn.Module):
         return prediction[:, 0] if source.output_dim == 1 else prediction
 
 
+class _SalukiUTR3MotifAttributionModel(torch.nn.Module):
+    def __init__(self, source: SalukiUTR3Motif) -> None:
+        super().__init__()
+        self.source = source
+        self.trunk = _SalukiExactAttributionModel(source.trunk)
+        self.motif_branch = source.motif_branch
+
+    def forward(self, X: torch.Tensor) -> torch.Tensor:
+        source = self.source
+        shifted = source.shift(source._to_bcl(X))
+        return self.trunk(shifted) + self.motif_branch(shifted)
+
+
 def _adapt_attribution_model(model: torch.nn.Module) -> torch.nn.Module:
     """Return a checkpoint-preserving model with hookable coupled operations."""
 
@@ -1188,6 +1202,8 @@ def _adapt_attribution_model(model: torch.nn.Module) -> torch.nn.Module:
         return _SalukiExactAttributionModel(model)
     if isinstance(model, SalukiCNNHybrid):
         return _SalukiCNNHybridAttributionModel(model)
+    if isinstance(model, SalukiUTR3Motif):
+        return _SalukiUTR3MotifAttributionModel(model)
     if isinstance(model, SmallCNN):
         return _SmallCNNAttributionModel(model)
     if isinstance(model, ConvolutionUniverse):

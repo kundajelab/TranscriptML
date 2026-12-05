@@ -55,12 +55,19 @@ def build_optimizer(
     params = dict(config["params"])
     params.setdefault("lr", float(cfg.learning_rate))
     params.setdefault("weight_decay", float(cfg.weight_decay))
+    if hasattr(model, "optimizer_parameter_groups"):
+        optim_params: Any = model.optimizer_parameter_groups(
+            lr=float(params["lr"]),
+            weight_decay=float(params["weight_decay"]),
+        )
+    else:
+        optim_params = model.parameters()
     if name == "adamw":
-        optimizer: torch.optim.Optimizer = torch.optim.AdamW(model.parameters(), **params)
+        optimizer: torch.optim.Optimizer = torch.optim.AdamW(optim_params, **params)
     elif name == "adam":
-        optimizer = torch.optim.Adam(model.parameters(), **params)
+        optimizer = torch.optim.Adam(optim_params, **params)
     elif name == "sgd":
-        optimizer = torch.optim.SGD(model.parameters(), **params)
+        optimizer = torch.optim.SGD(optim_params, **params)
     else:
         raise ValueError(f"optimizer must be one of: {', '.join(SUPPORTED_OPTIMIZERS)}")
     return optimizer, {"name": name, "params": params}
