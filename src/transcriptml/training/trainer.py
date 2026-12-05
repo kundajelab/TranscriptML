@@ -360,9 +360,14 @@ def _run_loader(
             loss_output = loss_fn(yhat, yb, auxb)
             loss = loss_output.loss
             if training:
+                if hasattr(model, "training_auxiliary_loss"):
+                    loss = loss + model.training_auxiliary_loss(yb, loss_fn, auxb)
                 loss.backward()
                 if gradient_clip_norm is not None and float(gradient_clip_norm) > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=float(gradient_clip_norm))
+                    if hasattr(model, "clip_gradients"):
+                        model.clip_gradients(float(gradient_clip_norm))
+                    else:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=float(gradient_clip_norm))
                 optimizer.step()
                 if scheduler is not None:
                     scheduler.step_batch()
@@ -657,6 +662,8 @@ def train_model(bundle: DatasetBundle, config: TrainConfig | Mapping[str, Any]) 
     best_epoch = -1
     stale = 0
     for epoch in range(1, cfg.epochs + 1):
+        if hasattr(model, "set_training_epoch"):
+            model.set_training_epoch(epoch)
         log_progress(f"epoch {epoch}/{cfg.epochs}: starting", enabled=cfg.progress)
         epoch_lr = float(optimizer.param_groups[0]["lr"])
         train_metrics = _run_loader(
@@ -753,7 +760,10 @@ def train_model(bundle: DatasetBundle, config: TrainConfig | Mapping[str, Any]) 
                 extra=checkpoint_extra,
             )
         else:
-            stale += 1
+            if int(getattr(model, "warmup_end_epoch", 0)) > epoch:
+                stale = 0
+            else:
+                stale += 1
         save_checkpoint(
             out / "last.pt",
             model,

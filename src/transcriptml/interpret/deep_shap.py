@@ -64,6 +64,7 @@ from transcriptml.models.saluki_cnn import (
     _SalukiFeatureEncoder,
     _SmallCNNFeatureEncoder,
 )
+from transcriptml.models.saluki_denovo_motif import SalukiDeNovoMotif
 from transcriptml.models.universe import ConvolutionUniverse
 from transcriptml.progress import ProgressReporter, log_progress
 
@@ -1177,6 +1178,92 @@ class _ConvolutionUniverseAttributionModel(torch.nn.Module):
         return prediction[:, 0] if source.output_dim == 1 else prediction
 
 
+class _SqueezedAdaptiveMaxPool1d(torch.nn.Module):
+    """Prediction-preserving global max pool backed by ``_AdaptiveMaxPool1d(1)``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pool = _AdaptiveMaxPool1d(1)
+
+    def forward(self, X: torch.Tensor) -> torch.Tensor:
+        return self.pool(X).squeeze(-1)
+
+
+class _SalukiDeNovoMotifAttributionModel(torch.nn.Module):
+    """Checkpoint-preserving DeepSHAP adapter for ``SalukiDeNovoMotif``."""
+
+    def __init__(self, source: SalukiDeNovoMotif) -> None:
+        super().__init__()
+        self.source = source
+        self.needs_spatial = source.motif_branch.gate_mode == "cross_trunk"
+        self.recurrent = _RecurrentSummary(
+            source.trunk.gru,
+            summary="sequence" if self.needs_spatial else "output-last",
+        )
+        self.head_act1 = torch.nn.ReLU()
+        self.head_act2 = torch.nn.ReLU()
+
+        branch = copy.copy(source.motif_branch)
+        branch._modules = source.motif_branch._modules.copy()
+        branch.max_pool = _SqueezedAdaptiveMaxPool1d()
+        branch.mask_product = BilinearOp("...,...->...")
+        branch.gate_mask_product = BilinearOp("...,...->...")
+        branch.gate_apply_product = BilinearOp("...,...->...")
+        self.motif_branch = branch
+
+    def forward(self, X: torch.Tensor) -> torch.Tensor:
+        source = self.source
+        shifted = source.shift(source._to_bcl(X))
+        t = source.trunk
+        z = t.conv0(shifted)
+        if getattr(t, "use_optimal_backbone", False):
+            z = t.stem_act(t.stem_ln(z))
+            for block in t.blocks:
+                z = block["conv"](z)
+                z = block["pool"](z)
+                z = block["ln"](z)
+                z = block["act"](z)
+                z = block["drop"](z)
+            z_pyr = z
+        else:
+            for block in t.blocks:
+                z = block["ln"](z)
+                z = block["act"](z)
+                z = block["conv"](z)
+                z = block["drop"](z)
+                z = block["pool"](z)
+            z_pyr = t.pre_rnn_act(t.pre_rnn_ln(z))
+
+        gru_in = torch.flip(z_pyr.transpose(1, 2), dims=[1])
+        if self.needs_spatial:
+            gru_seq = self.recurrent(gru_in)  # (B, F, L_pyr) in 3' -> 5' order
+            gru_last = gru_seq[:, :, -1]
+            gru_spatial = torch.flip(gru_seq, dims=[-1])
+        else:
+            gru_last = self.recurrent(gru_in)
+            gru_spatial = None
+
+        if getattr(t, "use_optimal_head", False):
+            h = t.drop1(t.bn2(self.head_act1(t.fc1(gru_last))))
+            y_trunk = t.fc2(h)
+        else:
+            h = t.fc1(self.head_act1(t.bn1(gru_last)))
+            h = t.drop1(h)
+            y_trunk = t.fc2(self.head_act2(t.bn2(h)))
+        if source.num_tasks == 1:
+            y_trunk = y_trunk.squeeze(-1)
+
+        scale = float(source.branch_scale.item())
+        if scale == 0.0:
+            return y_trunk
+        y_motif = self.motif_branch(
+            shifted,
+            z_pyr=z_pyr if self.needs_spatial else None,
+            gru_spatial=gru_spatial,
+        )
+        return y_trunk + y_motif * source.branch_scale
+
+
 def _adapt_attribution_model(model: torch.nn.Module) -> torch.nn.Module:
     """Return a checkpoint-preserving model with hookable coupled operations."""
 
@@ -1188,6 +1275,8 @@ def _adapt_attribution_model(model: torch.nn.Module) -> torch.nn.Module:
         return _SalukiExactAttributionModel(model)
     if isinstance(model, SalukiCNNHybrid):
         return _SalukiCNNHybridAttributionModel(model)
+    if isinstance(model, SalukiDeNovoMotif):
+        return _SalukiDeNovoMotifAttributionModel(model)
     if isinstance(model, SmallCNN):
         return _SmallCNNAttributionModel(model)
     if isinstance(model, ConvolutionUniverse):

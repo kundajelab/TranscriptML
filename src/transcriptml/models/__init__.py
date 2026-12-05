@@ -13,9 +13,15 @@ from transcriptml.models.rbpnet import RBPNet, RBPNetConfig, RBPNetOutput
 from transcriptml.models.reproduce import SalukiExact, SalukiExactConfig
 from transcriptml.models.saluki import SalukiLike, SalukiLikeConfig
 from transcriptml.models.saluki_cnn import SalukiCNNHybrid, SalukiCNNHybridConfig
+from transcriptml.models.saluki_denovo_motif import (
+    DeNovoMotifScannerBranch,
+    SalukiDeNovoMotif,
+    SalukiDeNovoMotifConfig,
+)
 from transcriptml.models.universe import ConvolutionUniverse, ConvolutionUniverseConfig
 
 __all__ = [
+    "DeNovoMotifScannerBranch",
     "LegNet",
     "LegNetConfig",
     "ConvolutionUniverse",
@@ -24,6 +30,8 @@ __all__ = [
     "RBPNet",
     "RBPNetConfig",
     "RBPNetOutput",
+    "SalukiDeNovoMotif",
+    "SalukiDeNovoMotifConfig",
     "SalukiExact",
     "SalukiExactConfig",
     "SalukiCNNHybrid",
