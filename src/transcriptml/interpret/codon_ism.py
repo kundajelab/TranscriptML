@@ -160,6 +160,8 @@ def codon_alternates(
     if ref not in CODON_TO_AA:
         return ()
     if policy == "synonymous":
+        if not include_stop_codons and ref in STOP_CODONS:
+            return ()
         aa = CODON_TO_AA[ref]
         return tuple(codon for codon in AA_TO_CODONS[aa] if codon != ref)
     pool = ALL_CODONS if include_stop_codons else SENSE_CODONS

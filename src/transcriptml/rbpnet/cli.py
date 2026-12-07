@@ -43,8 +43,38 @@ def add_rbpnet_parser(subparsers) -> None:
         help="canonical locus coordinates (default: mature_transcript)",
     )
     preprocess.add_argument(
-        "--read1-rna-strand", choices=("opposite", "same", "unstranded"), default="opposite",
-        help="RNA strand relative to read1 alignment (default: opposite for eCLIP)",
+        "--informative-read",
+        choices=("read2", "read1", "single_end"),
+        default="read2",
+        help="which alignment carries the crosslink 5-prime end (default: read2 for ENCODE eCLIP)",
+    )
+    preprocess.add_argument(
+        "--read-rna-strand",
+        choices=("same", "opposite", "unstranded"),
+        default=None,
+        help="RNA strand relative to the informative read (default: same for read2/single_end, opposite for read1)",
+    )
+    preprocess.add_argument(
+        "--read1-rna-strand",
+        choices=("opposite", "same", "unstranded"),
+        default=None,
+        help="deprecated alias for --read-rna-strand",
+    )
+    preprocess.add_argument(
+        "--crosslink-shift",
+        type=int,
+        default=-1,
+        help="RNA 5-prime->3-prime shift applied to the 5-prime aligned base (default: -1 for RT truncation)",
+    )
+    preprocess.add_argument(
+        "--allow-improper-pairs",
+        action="store_true",
+        help="do not require SAM proper-pair flag on paired-end libraries",
+    )
+    preprocess.add_argument(
+        "--allow-multimappers",
+        action="store_true",
+        help="do not filter out alignments with BAM tag NH > 1",
     )
     preprocess.add_argument("--min-mapq", type=int, default=1)
     preprocess.add_argument("--include-duplicates", action="store_true")
@@ -149,6 +179,12 @@ def add_rbpnet_parser(subparsers) -> None:
     select.add_argument("--negative-fdr", type=float, default=0.05)
     select.add_argument("--negative-max-log2-ratio", type=float, default=-0.5)
     select.add_argument("--stitch-gap", type=int, default=0)
+    select.add_argument(
+        "--max-stitched-span",
+        type=int,
+        default=200,
+        help="maximum stitched interval span in peak_gray_negative (0 disables cap; default: 200)",
+    )
     select.add_argument("--overwrite", action="store_true")
     select.add_argument("--no-progress", action="store_true")
 
@@ -207,7 +243,12 @@ def run_rbpnet_command(args: argparse.Namespace, parser: argparse.ArgumentParser
                 ips=tuple(_sample(value, "ip") for value in args.ip_bam),
                 output_dir=args.output_dir,
                 coordinate_space=args.coordinate_space,
+                informative_read=args.informative_read,
+                read_rna_strand=args.read_rna_strand,
                 read1_rna_strand=args.read1_rna_strand,
+                require_proper_pair=not args.allow_improper_pairs,
+                unique_only=not args.allow_multimappers,
+                crosslink_shift=args.crosslink_shift,
                 min_mapq=args.min_mapq,
                 exclude_duplicates=not args.include_duplicates,
                 signal_compression=args.signal_compression,
@@ -261,6 +302,7 @@ def run_rbpnet_command(args: argparse.Namespace, parser: argparse.ArgumentParser
                 negative_fdr=args.negative_fdr,
                 negative_max_log2_ratio=args.negative_max_log2_ratio,
                 stitch_gap=args.stitch_gap,
+                max_stitched_span=None if args.max_stitched_span == 0 else args.max_stitched_span,
                 overwrite=args.overwrite,
                 progress=not args.no_progress,
             ))

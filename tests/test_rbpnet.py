@@ -172,7 +172,7 @@ def test_bam_assignment_reports_transcript_incompatibility(tmp_path):
             read = pysam.AlignedSegment()
             read.query_name = name
             read.query_sequence = "A" * length
-            read.flag = 81
+            read.flag = 131  # paired, proper_pair, read2, forward -> + strand RNA
             read.reference_id = 0
             read.reference_start = start
             read.mapping_quality = 60
@@ -183,7 +183,7 @@ def test_bam_assignment_reports_transcript_incompatibility(tmp_path):
     with create_signal_store(tmp_path / "signals.h5", [tx], ["ip"], ["ip"]) as store:
         qc, counts = extract_bam_to_store(
             bam_path, 0, store["counts"], [tx], ExonBinIndex([tx]),
-            "opposite", 1, True, tmp_path, progress=False,
+            "same", 1, True, tmp_path, progress=False,
         )
     assert qc["retained"] == 1
     assert qc["transcript_incompatible"] == 1
@@ -255,7 +255,7 @@ def test_gene_space_bam_assignment_retains_intronic_and_spliced_reads(tmp_path):
             read = pysam.AlignedSegment()
             read.query_name = name
             read.query_sequence = "A" * query_length
-            read.flag = 81  # read1, reverse; opposite-strand RNA is plus
+            read.flag = 131  # paired, proper_pair, read2, forward; same-strand RNA is plus
             read.reference_id = 0
             read.reference_start = start
             read.mapping_quality = 60
@@ -267,12 +267,12 @@ def test_gene_space_bam_assignment_retains_intronic_and_spliced_reads(tmp_path):
     with create_signal_store(tmp_path / "gene.h5", [gene], ["ip"], ["ip"]) as store:
         gene_qc, gene_counts = extract_bam_to_store(
             bam_path, 0, store["counts"], [gene], ExonBinIndex([gene]),
-            "opposite", 1, True, tmp_path, progress=False,
+            "same", 1, True, tmp_path, progress=False,
         )
     with create_signal_store(tmp_path / "mature.h5", [mature], ["ip"], ["ip"]) as store:
         mature_qc, mature_counts = extract_bam_to_store(
             bam_path, 0, store["counts"], [mature], ExonBinIndex([mature]),
-            "opposite", 1, True, tmp_path, progress=False,
+            "same", 1, True, tmp_path, progress=False,
         )
     assert gene_qc["retained"] == 3
     assert mature_qc["retained"] == 2
@@ -295,9 +295,9 @@ def test_preprocess_pipeline_manifest_tpm_effective_sizes_and_missing_contig(tmp
     header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 80}]}
     with pysam.AlignmentFile(bam_path, "wb", header=header) as bam:
         read = pysam.AlignedSegment()
-        read.query_name = "retained_read1"
+        read.query_name = "retained_read2"
         read.query_sequence = "AAAA"
-        read.flag = 81
+        read.flag = 131
         read.reference_id = 0
         read.reference_start = 4
         read.mapping_quality = 60
@@ -344,10 +344,10 @@ def test_full_gene_preprocessing_reader_orientation_introns_and_mature_regressio
     bam_path = tmp_path / "reads.bam"
     header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 1000}]}
     records = [
-        ("plus_junction", 105, ((pysam.CMATCH, 5), (pysam.CREF_SKIP, 90), (pysam.CMATCH, 5)), 10, 81),
-        ("plus_intron", 150, ((pysam.CMATCH, 4),), 4, 81),
-        ("minus_junction", 405, ((pysam.CMATCH, 5), (pysam.CREF_SKIP, 90), (pysam.CMATCH, 5)), 10, 65),
-        ("minus_intron", 450, ((pysam.CMATCH, 4),), 4, 65),
+        ("plus_junction", 105, ((pysam.CMATCH, 5), (pysam.CREF_SKIP, 90), (pysam.CMATCH, 5)), 10, 131),
+        ("plus_intron", 151, ((pysam.CMATCH, 4),), 4, 131),
+        ("minus_junction", 405, ((pysam.CMATCH, 5), (pysam.CREF_SKIP, 90), (pysam.CMATCH, 5)), 10, 147),
+        ("minus_intron", 450, ((pysam.CMATCH, 4),), 4, 147),
     ]
     with pysam.AlignmentFile(bam_path, "wb", header=header) as bam:
         for name, start, cigar, query_length, flag in records:

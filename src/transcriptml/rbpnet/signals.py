@@ -16,8 +16,23 @@ from transcriptml.rbpnet._progress import ProgressReporter, track
 from transcriptml.rbpnet.coordinates import Transcript
 
 
-def read1_rna_strand(is_reverse: bool, orientation: str) -> str | None:
-    """Infer RNA strand from the read1 alignment and library convention."""
+INFORMATIVE_READS = ("read2", "read1", "single_end")
+
+
+def default_read_rna_strand(informative_read: str) -> str:
+    """Return the standard eCLIP RNA strand orientation for ``informative_read``."""
+
+    if informative_read in {"read2", "single_end"}:
+        return "same"
+    if informative_read == "read1":
+        return "opposite"
+    raise ValueError(
+        f"informative_read must be one of {', '.join(INFORMATIVE_READS)}; got {informative_read!r}"
+    )
+
+
+def read_rna_strand(is_reverse: bool, orientation: str) -> str | None:
+    """Infer RNA strand from the informative read alignment and library convention."""
 
     read_strand = "-" if is_reverse else "+"
     if orientation == "opposite":
@@ -26,7 +41,11 @@ def read1_rna_strand(is_reverse: bool, orientation: str) -> str | None:
         return read_strand
     if orientation == "unstranded":
         return None
-    raise ValueError(f"unknown read1/RNA orientation: {orientation}")
+    raise ValueError(f"unknown read/RNA orientation: {orientation}")
+
+
+# Backward-compatible alias.
+read1_rna_strand = read_rna_strand
 
 
 def five_prime_reference_position(read) -> int | None:
@@ -414,10 +433,18 @@ def extract_bam_to_store(
     exclude_duplicates: bool,
     temp_dir: str | Path | None = None,
     *,
+    informative_read: str = "read2",
+    require_proper_pair: bool = True,
+    unique_only: bool = True,
+    crosslink_shift: int = -1,
     progress: bool = True,
 ) -> tuple[dict, np.ndarray]:
-    """Stream one BAM, disk-aggregate sparse events, and fill one HDF5 row."""
+    """Stream one BAM, disk-aggregate sparse crosslink events, and fill one HDF5 row."""
 
+    if informative_read not in INFORMATIVE_READS:
+        raise ValueError(
+            f"informative_read must be one of {', '.join(INFORMATIVE_READS)}; got {informative_read!r}"
+        )
     ensure_bam_index(bam_path)
     validate_bam_contigs(bam_path, transcripts)
     qc: Counter[str] = Counter()
@@ -441,12 +468,29 @@ def extract_bam_to_store(
             )
             for read in reads:
                 qc["records_seen"] += 1
-                if not read.is_read1:
-                    qc["not_read1"] += 1
-                    continue
-                qc["read1_seen"] += 1
+                if informative_read == "read2":
+                    if not read.is_read2:
+                        qc["wrong_read_mate"] += 1
+                        continue
+                elif informative_read == "read1":
+                    if not read.is_read1:
+                        qc["wrong_read_mate"] += 1
+                        continue
+                else:  # single_end
+                    if read.is_paired:
+                        qc["wrong_read_mate"] += 1
+                        continue
+                qc["informative_reads_seen"] += 1
                 if read.is_unmapped:
                     qc["unmapped"] += 1
+                    continue
+                if (
+                    informative_read != "single_end"
+                    and require_proper_pair
+                    and read.is_paired
+                    and not read.is_proper_pair
+                ):
+                    qc["improper_pair"] += 1
                     continue
                 if read.is_secondary:
                     qc["secondary"] += 1
@@ -460,6 +504,10 @@ def extract_bam_to_store(
                 if exclude_duplicates and read.is_duplicate:
                     qc["duplicate"] += 1
                     continue
+                if unique_only and read.has_tag("NH"):
+                    if int(read.get_tag("NH")) != 1:
+                        qc["multimapper_nh"] += 1
+                        continue
                 if read.mapping_quality < min_mapq:
                     qc["low_mapq"] += 1
                     continue
@@ -468,7 +516,7 @@ def extract_bam_to_store(
                     qc["invalid_crosslink_position"] += 1
                     continue
                 qc["passing_filters"] += 1
-                strand = read1_rna_strand(read.is_reverse, orientation)
+                strand = read_rna_strand(read.is_reverse, orientation)
                 matches = exon_index.query(read.reference_name, pos, strand)
                 if not matches:
                     qc["no_compatible_transcript"] += 1
@@ -481,7 +529,11 @@ def extract_bam_to_store(
                     qc["ambiguous_transcript"] += 1
                     continue
                 tx_index, tx_pos = compatible[0]
-                flat_position = transcripts[tx_index].offset + tx_pos
+                shifted_tx_pos = tx_pos + int(crosslink_shift)
+                if shifted_tx_pos < 0 or shifted_tx_pos >= transcripts[tx_index].length:
+                    qc["shifted_out_of_bounds"] += 1
+                    continue
+                flat_position = transcripts[tx_index].offset + shifted_tx_pos
                 batch[flat_position] += 1
                 transcript_counts[tx_index] += 1
                 transcript_hit[tx_index] = True
@@ -515,9 +567,11 @@ def extract_bam_to_store(
     qc["transcripts_with_signal"] = int(transcript_hit.sum())
     qc["transcripts_total"] = len(transcripts)
     fields = (
-        "records_seen", "read1_seen", "not_read1", "unmapped", "secondary", "supplementary",
-        "qc_fail", "duplicate", "low_mapq", "invalid_crosslink_position", "passing_filters",
-        "no_compatible_transcript", "transcript_incompatible", "ambiguous_transcript", "retained",
+        "records_seen", "informative_reads_seen", "wrong_read_mate", "improper_pair",
+        "unmapped", "secondary", "supplementary", "qc_fail", "duplicate",
+        "multimapper_nh", "low_mapq", "invalid_crosslink_position", "passing_filters",
+        "no_compatible_transcript", "transcript_incompatible", "ambiguous_transcript",
+        "shifted_out_of_bounds", "retained",
         "unique_crosslink_positions", "transcripts_with_signal", "transcripts_total",
     )
     return {field: int(qc[field]) for field in fields}, transcript_counts

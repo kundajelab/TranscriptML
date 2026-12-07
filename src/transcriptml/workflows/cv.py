@@ -169,6 +169,9 @@ def prepare_cv_fold(
     config = json.loads(Path(base_config).read_text(encoding="utf-8"))
     config["dataset"] = str(fold_dataset)
     config["output_dir"] = str(model_dir)
+    config["split_source"] = "bundle"
+    config.pop("cv_plan", None)
+    config.pop("fold", None)
     config["seed"] = int(config.get("seed", seed)) + int(fold)
     config.setdefault("mmap_mode", "r")
     config = _with_required_model(config, model)

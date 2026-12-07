@@ -1232,12 +1232,13 @@ def _adapt_attribution_model(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
-def _prepare_attribution_input(
+def _build_adapted_attribution_model(
     predictor: Predictor | EnsemblePredictor,
-    X: np.ndarray | torch.Tensor,
     *,
-    batch_size: int | None = None,
-) -> TangermemeInput:
+    has_annotations: bool,
+) -> tuple[torch.nn.Module, str | torch.device, int]:
+    """Adapt a predictor once for DeepSHAP attribution."""
+
     module, device, default_batch_size, differentiable = _predictor_module(predictor)
     if not differentiable:
         raise TypeError("DeepSHAP requires differentiable PyTorch model predictors")
@@ -1251,7 +1252,20 @@ def _prepare_attribution_input(
     else:
         module = _adapt_attribution_model(module)
     module = _Output2D(module).eval()
+    if has_annotations:
+        module = _AnnotatedSequenceModel(module).eval()
+    return module, device, int(default_batch_size)
 
+
+def _prepare_attribution_input(
+    predictor: Predictor | EnsemblePredictor,
+    X: np.ndarray | torch.Tensor,
+    *,
+    batch_size: int | None = None,
+    adapted_model: torch.nn.Module | None = None,
+    device: str | torch.device | None = None,
+    default_batch_size: int | None = None,
+) -> TangermemeInput:
     values = (
         X.detach().cpu()
         if isinstance(X, torch.Tensor)
@@ -1259,10 +1273,20 @@ def _prepare_attribution_input(
     )
     if values.ndim != 3 or values.shape[1] < 4:
         raise ValueError(f"Expected X with shape (N, C>=4, L), got {tuple(values.shape)}")
+    has_annotations = values.shape[1] > 4
+    if adapted_model is None or device is None or default_batch_size is None:
+        module, resolved_device, resolved_default_bs = _build_adapted_attribution_model(
+            predictor,
+            has_annotations=has_annotations,
+        )
+    else:
+        module = adapted_model
+        resolved_device = device
+        resolved_default_bs = int(default_batch_size)
+
     args: tuple[torch.Tensor, ...] | None = None
-    if values.shape[1] > 4:
+    if has_annotations:
         args = (values[:, 4:].contiguous(),)
-        module = _AnnotatedSequenceModel(module)
     sequences = values[:, :4].contiguous()
     valid_values = torch.logical_or(sequences == 0, sequences == 1)
     column_sums = sequences.sum(dim=1)
@@ -1272,14 +1296,14 @@ def _prepare_attribution_input(
             "DeepSHAP nucleotide channels must be one-hot encoded, with all-zero "
             "columns permitted for padding or unknown bases"
         )
-    resolved_batch_size = int(default_batch_size if batch_size is None else batch_size)
+    resolved_batch_size = int(resolved_default_bs if batch_size is None else batch_size)
     if resolved_batch_size <= 0:
         raise ValueError("batch_size must be positive")
     return TangermemeInput(
         model=module,
         sequences=sequences,
         args=args,
-        device=device,
+        device=resolved_device,
         batch_size=resolved_batch_size,
         differentiable=True,
     )
@@ -1441,7 +1465,7 @@ def compute_deep_shap_attributions(
     evaluation: ReferenceEvaluation,
     *,
     target: int = 0,
-    attribution_batch_size: int = 1,
+    attribution_batch_size: int = 20,
     ig_points: int = 8,
     max_ig_points: int = 32,
     convergence_atol: float = 1e-3,
@@ -1509,6 +1533,12 @@ def compute_deep_shap_attributions(
     processed_low = 0
     retry_count = 0
 
+    adapted_model, adapted_device, adapted_default_bs = _build_adapted_attribution_model(
+        predictor,
+        has_annotations=arr.shape[1] > 4,
+    )
+    has_local_ig = _uses_local_ig(adapted_model)
+
     for sequence_index_value in eligible_indices:
         sequence_index = int(sequence_index_value)
         generated = reference_generator.generate(arr[sequence_index], sequence_index=sequence_index)
@@ -1520,6 +1550,9 @@ def compute_deep_shap_attributions(
             predictor,
             arr[sequence_index : sequence_index + 1],
             batch_size=attribution_batch_size,
+            adapted_model=adapted_model,
+            device=adapted_device,
+            default_batch_size=adapted_default_bs,
         )
         references = torch.as_tensor(np.asarray(generated.references[:, :4])).unsqueeze(0)
         diagnostic = diagnostic_by_index[sequence_index]
@@ -1534,7 +1567,6 @@ def compute_deep_shap_attributions(
         pairwise_threshold = (
             float(convergence_atol) + float(convergence_rtol) * pairwise_scale
         )
-        has_local_ig = _uses_local_ig(prepared.model)
         points = int(ig_points)
         final_hyp: np.ndarray | None = None
         final_actual: np.ndarray | None = None
@@ -1865,7 +1897,7 @@ def run_deep_shap(
     reference_config: ReferenceConfig | None = None,
     target: int = 0,
     prediction_batch_size: int | None = None,
-    attribution_batch_size: int = 1,
+    attribution_batch_size: int = 20,
     confidence_threshold: float = 0.95,
     minimum_effect_size: float | None = None,
     zero_atol: float = 1e-6,

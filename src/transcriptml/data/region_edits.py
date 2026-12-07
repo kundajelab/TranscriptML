@@ -162,25 +162,90 @@ def randomize_nucleotides_inplace(
     write_base_symbols(x, start, end, symbols, channels)
 
 
+_STOP_CODONS = frozenset({"UAA", "UAG", "UGA"})
+
+
+def _decode_codon_at(
+    x: np.ndarray,
+    start: int,
+    *,
+    base_channels: np.ndarray,
+    base_letters: Sequence[str],
+) -> str | None:
+    """Decode one 3-nt codon at ``start`` or return ``None`` if ambiguous."""
+
+    symbols = base_symbols(x, int(start), int(start) + 3, base_channels)
+    if symbols.size != 3 or np.any(symbols < 0):
+        return None
+    letters = tuple(str(letter).upper().replace("T", "U") for letter in base_letters)
+    if len(letters) < int(np.max(symbols)) + 1:
+        return None
+    return "".join(letters[int(offset)] for offset in symbols)
+
+
+def _mutable_codon_shuffle_starts(
+    x: np.ndarray,
+    *,
+    cds: Any,
+    base_channels: np.ndarray,
+    base_letters: Sequence[str] = ("A", "C", "G", "U"),
+    preserve_start_codon: bool = True,
+    preserve_stop_codon: bool = True,
+) -> np.ndarray:
+    """Return complete CDS codon starts eligible for codon shuffling.
+
+    By default, holds the initiation codon (first annotated codon) and any
+    terminal stop codon (last annotated codon when it decodes to UAA/UAG/UGA)
+    fixed so codon shuffles preserve translation boundaries and do not inject
+    premature termination codons into the CDS.
+    """
+
+    starts = np.asarray(cds.starts, dtype=np.int64)
+    starts = starts[(starts >= int(cds.cds_start)) & (starts + 2 <= int(cds.cds_end))]
+    if starts.size == 0:
+        return starts
+    keep = np.ones(starts.size, dtype=bool)
+    if preserve_start_codon:
+        keep[0] = False
+    if preserve_stop_codon and starts.size >= 1:
+        terminal = _decode_codon_at(
+            x,
+            int(starts[-1]),
+            base_channels=base_channels,
+            base_letters=base_letters,
+        )
+        if terminal in _STOP_CODONS:
+            keep[-1] = False
+    return starts[keep]
+
+
 def shuffle_codons_inplace(
     x: np.ndarray,
     *,
     cds: Any,
     base_channels: np.ndarray,
     rng: np.random.Generator,
+    base_letters: Sequence[str] = ("A", "C", "G", "U"),
+    preserve_start_codon: bool = True,
+    preserve_stop_codon: bool = True,
 ) -> None:
     """Permute complete annotated CDS codons as three-base units."""
 
-    starts = np.asarray(cds.starts, dtype=np.int64)
-    starts = starts[(starts >= int(cds.cds_start)) & (starts + 2 <= int(cds.cds_end))]
-    if starts.size == 0:
+    starts = _mutable_codon_shuffle_starts(
+        x,
+        cds=cds,
+        base_channels=base_channels,
+        base_letters=base_letters,
+        preserve_start_codon=preserve_start_codon,
+        preserve_stop_codon=preserve_stop_codon,
+    )
+    if starts.size <= 1:
         return
     codons = np.stack(
         [base_symbols(x, int(start), int(start) + 3, base_channels) for start in starts],
         axis=0,
     )
-    if codons.shape[0] > 1:
-        codons = codons[rng.permutation(codons.shape[0])]
+    codons = codons[rng.permutation(codons.shape[0])]
     for start, codon in zip(starts.tolist(), codons, strict=True):
         write_base_symbols(x, int(start), int(start) + 3, codon, base_channels)
 
@@ -311,6 +376,9 @@ def shuffle_codons_batch(
     base_channels: np.ndarray,
     n_replicates: int,
     rng: np.random.Generator,
+    base_letters: Sequence[str] = ("A", "C", "G", "U"),
+    preserve_start_codon: bool = True,
+    preserve_stop_codon: bool = True,
 ) -> np.ndarray:
     """Return ``n_replicates`` copies with complete annotated CDS codons permuted."""
 
@@ -319,9 +387,15 @@ def shuffle_codons_batch(
     mutants = np.repeat(arr[None], count, axis=0)
     if count <= 0:
         return mutants
-    starts = np.asarray(cds.starts, dtype=np.int64)
-    starts = starts[(starts >= int(cds.cds_start)) & (starts + 2 <= int(cds.cds_end))]
-    if starts.size == 0:
+    starts = _mutable_codon_shuffle_starts(
+        arr,
+        cds=cds,
+        base_channels=base_channels,
+        base_letters=base_letters,
+        preserve_start_codon=preserve_start_codon,
+        preserve_stop_codon=preserve_stop_codon,
+    )
+    if starts.size <= 1:
         return mutants
     channels = np.asarray(base_channels, dtype=np.int64)
     k = int(starts.size)

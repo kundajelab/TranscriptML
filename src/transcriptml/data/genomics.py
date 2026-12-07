@@ -40,6 +40,7 @@ class TranscriptFeature:
     strand: str
     exons: tuple[GTFRecord, ...]
     cds: tuple[GTFRecord, ...] = ()
+    stop_codons: tuple[GTFRecord, ...] = ()
     attributes: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -58,7 +59,7 @@ class TranscriptFeature:
     def has_cds(self) -> bool:
         """Return whether the transcript has an annotated exonic coding sequence."""
 
-        return bool(self.cds) and _cds_transcript_bounds(self, _build_exon_map(self)) is not None
+        return bool(self.cds) and _cds_transcript_bounds(self, _build_exon_map(self), include_stop_codon_in_cds=False) is not None
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,7 @@ class _TranscriptMutable:
     attrs: dict[str, str]
     exons: list[GTFRecord] = field(default_factory=list)
     cds: list[GTFRecord] = field(default_factory=list)
+    stop_codons: list[GTFRecord] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -321,8 +323,8 @@ def load_transcript_features(
 
     wanted = {str(x) for x in transcript_ids} if transcript_ids is not None else None
     grouped: dict[str, _TranscriptMutable] = {}
-    reporter = ProgressReporter("parse GTF exon/CDS records", unit="records", enabled=progress)
-    for rec in iter_gtf_records(gtf_path, features=("exon", "CDS")):
+    reporter = ProgressReporter("parse GTF exon/CDS/stop_codon records", unit="records", enabled=progress)
+    for rec in iter_gtf_records(gtf_path, features=("exon", "CDS", "stop_codon")):
         reporter.update()
         tid = rec.attributes.get("transcript_id") or rec.attributes.get("transcript")
         if not tid or (wanted is not None and tid not in wanted):
@@ -341,10 +343,13 @@ def load_transcript_features(
         elif item.chrom != rec.chrom or item.strand != rec.strand:
             raise ValueError(f"Transcript {tid} has features on multiple chromosomes or strands")
         item.attrs.update({k: v for k, v in rec.attributes.items() if k not in item.attrs})
-        if rec.feature.lower() == "exon":
+        feat_lower = rec.feature.lower()
+        if feat_lower == "exon":
             item.exons.append(rec)
-        elif rec.feature.lower() == "cds":
+        elif feat_lower == "cds":
             item.cds.append(rec)
+        elif feat_lower == "stop_codon":
+            item.stop_codons.append(rec)
 
     out: dict[str, TranscriptFeature] = {}
     for tid, item in grouped.items():
@@ -356,6 +361,7 @@ def load_transcript_features(
             strand=item.strand,
             exons=tuple(item.exons),
             cds=tuple(item.cds),
+            stop_codons=tuple(item.stop_codons),
             attributes=dict(item.attrs),
         )
         if mrna_only and not feature.has_cds:
@@ -448,57 +454,150 @@ def _map_interval_to_transcript(
     return mapped
 
 
+def _parse_gtf_phase(frame: str | None) -> int:
+    """Return GTF CDS reading-frame phase offset (0, 1, or 2)."""
+
+    text = "" if frame is None else str(frame).strip()
+    if text in {"0", "1", "2"}:
+        return int(text)
+    return 0
+
+
+def _cds_transcript_spans(
+    feature: TranscriptFeature,
+    exon_map: Sequence[_ExonMap],
+    *,
+    include_stop_codon_in_cds: bool = True,
+) -> list[tuple[int, int, int]]:
+    """Return merged transcript-coordinate CDS spans as ``(start, end, initial_phase)``.
+
+    Adjacent or overlapping CDS pieces (and, when ``include_stop_codon_in_cds``
+    is true, GTF ``stop_codon`` pieces) are merged into contiguous spans while
+    preserving the leading GTF ``frame`` (phase) of each contiguous span.
+    """
+
+    if not feature.cds:
+        return []
+    records: list[GTFRecord] = list(feature.cds)
+    if include_stop_codon_in_cds and feature.stop_codons:
+        records.extend(feature.stop_codons)
+
+    mapped: list[tuple[int, int, int, bool]] = []
+    for rec in records:
+        is_cds = rec.feature.lower() == "cds"
+        phase = _parse_gtf_phase(rec.frame) if is_cds else 0
+        for tx_start, tx_end in _map_interval_to_transcript(rec, exon_map, strand=feature.strand):
+            if tx_end > tx_start:
+                mapped.append((int(tx_start), int(tx_end), phase, is_cds))
+    if not mapped:
+        return []
+
+    # Sort in 5' -> 3' transcript order; prefer CDS records ahead of stop_codon at equal start.
+    mapped.sort(key=lambda item: (item[0], item[1], 0 if item[3] else 1))
+    merged: list[tuple[int, int, int]] = []
+    cur_start, cur_end, cur_phase, _ = mapped[0]
+    for start, end, phase, _ in mapped[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            merged.append((cur_start, cur_end, cur_phase))
+            cur_start, cur_end, cur_phase = start, end, phase
+    merged.append((cur_start, cur_end, cur_phase))
+    return merged
+
+
 def _cds_transcript_bounds(
     feature: TranscriptFeature,
     exon_map: Sequence[_ExonMap],
+    *,
+    include_stop_codon_in_cds: bool = True,
 ) -> tuple[int, int] | None:
     """Return exact half-open transcript-coordinate CDS bounds."""
 
-    ranges: list[tuple[int, int]] = []
-    for cds in feature.cds:
-        ranges.extend(_map_interval_to_transcript(cds, exon_map, strand=feature.strand))
-    if not ranges:
+    spans = _cds_transcript_spans(
+        feature,
+        exon_map,
+        include_stop_codon_in_cds=include_stop_codon_in_cds,
+    )
+    if not spans:
         return None
-    return min(start for start, _ in ranges), max(end for _, end in ranges)
+    return spans[0][0], spans[-1][1]
 
 
-def _cds_codon_positions(feature: TranscriptFeature, exon_map: Sequence[_ExonMap]) -> tuple[int, ...]:
-    """Return transcript-coordinate codon-start positions for CDS features.
+def _cds_codon_positions(
+    feature: TranscriptFeature,
+    exon_map: Sequence[_ExonMap],
+    *,
+    include_stop_codon_in_cds: bool = True,
+) -> tuple[int, ...]:
+    """Return transcript-coordinate starts of complete 3-nt codons for CDS features.
+
+    Honors GTF ``frame`` (phase) offsets and excludes trailing incomplete
+    1--2 nt stub codons on non-multiple-of-3 CDS annotations.
 
     Args:
-        feature: Transcript annotation containing CDS intervals.
+        feature: Transcript annotation containing CDS (and optional stop_codon) intervals.
         exon_map: Ordered exon spans in transcript coordinates.
+        include_stop_codon_in_cds: Whether to merge GTF ``stop_codon`` features
+            into the annotated CDS span before placing codon-start marks.
     """
 
-    bounds = _cds_transcript_bounds(feature, exon_map)
-    if bounds is None:
+    spans = _cds_transcript_spans(
+        feature,
+        exon_map,
+        include_stop_codon_in_cds=include_stop_codon_in_cds,
+    )
+    if not spans:
         return ()
-    cds_start, cds_end = bounds
-    return tuple(int(x) for x in range(int(cds_start), int(cds_end), 3))
+    positions: list[int] = []
+    for span_start, span_end, phase in spans:
+        first_codon = int(span_start) + int(phase)
+        if first_codon + 3 > int(span_end):
+            continue
+        positions.extend(range(first_codon, int(span_end) - 2, 3))
+    return tuple(int(x) for x in positions)
 
 
-def transcript_record_from_feature(feature: TranscriptFeature, fasta: _FastaAccessor) -> TranscriptRecord:
+def transcript_record_from_feature(
+    feature: TranscriptFeature,
+    fasta: _FastaAccessor,
+    *,
+    include_stop_codon_in_cds: bool = True,
+) -> TranscriptRecord:
     """Create a transcript sequence record from one annotated transcript feature.
 
     Args:
         feature: Transcript annotation to convert.
         fasta: FASTA accessor containing the source genomic sequence.
+        include_stop_codon_in_cds: Whether to merge GTF ``stop_codon`` features
+            into the annotated CDS so the terminal stop codon is marked in the
+            CDS channel rather than falling into the 3' UTR.
     """
 
     exon_map = _build_exon_map(feature)
     sequence = _sequence_for_feature(feature, fasta)
     splice_positions = tuple(int(exon.tx_start - 1) for exon in exon_map[1:])
-    cds_positions = _cds_codon_positions(feature, exon_map)
-    cds_bounds = _cds_transcript_bounds(feature, exon_map)
+    cds_spans = _cds_transcript_spans(
+        feature,
+        exon_map,
+        include_stop_codon_in_cds=include_stop_codon_in_cds,
+    )
+    cds_positions = _cds_codon_positions(
+        feature,
+        exon_map,
+        include_stop_codon_in_cds=include_stop_codon_in_cds,
+    )
     attrs = dict(feature.attributes)
-    cds_start = int(cds_bounds[0]) if cds_bounds is not None else None
-    cds_end = int(cds_bounds[1]) if cds_bounds is not None else None
+    cds_start = int(cds_spans[0][0]) if cds_spans else None
+    cds_end = int(cds_spans[-1][1]) if cds_spans else None
+    cds_length = int(sum(end - start for start, end, _ in cds_spans)) if cds_spans else 0
     metadata: dict[str, object] = {
         "chrom": feature.chrom,
         "strand": feature.strand,
         "exon_count": feature.exon_count,
         "transcript_length": len(sequence),
-        "cds_length": len(cds_positions) * 3 if cds_positions else 0,
+        "cds_length": cds_length,
         "cds_start": cds_start,
         "cds_end": cds_end,
     }
@@ -520,6 +619,7 @@ def extract_transcript_records(
     *,
     transcript_ids: set[str] | Sequence[str] | None = None,
     mrna_only: bool = False,
+    include_stop_codon_in_cds: bool = True,
     progress: bool = True,
 ) -> list[TranscriptRecord]:
     """Extract transcript sequences and Saluki annotation positions from GTF/FASTA.
@@ -531,6 +631,8 @@ def extract_transcript_records(
             omitted, all annotated transcripts with exons are extracted.
         mrna_only: Whether to retain only transcripts with annotated exonic CDS
             intervals.
+        include_stop_codon_in_cds: Whether to merge GTF ``stop_codon`` features
+            into the annotated CDS span (default ``True``).
         progress: Whether to emit progress messages while extracting records.
     """
 
@@ -551,7 +653,13 @@ def extract_transcript_records(
         )
         records = []
         for feature in features.values():
-            records.append(transcript_record_from_feature(feature, fasta))
+            records.append(
+                transcript_record_from_feature(
+                    feature,
+                    fasta,
+                    include_stop_codon_in_cds=include_stop_codon_in_cds,
+                )
+            )
             reporter.update()
         reporter.close()
         return records

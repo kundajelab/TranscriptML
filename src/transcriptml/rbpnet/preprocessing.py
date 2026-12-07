@@ -19,7 +19,14 @@ from transcriptml.rbpnet.annotation import parse_gtf
 from transcriptml.rbpnet.coordinates import COORDINATE_SPACES
 from transcriptml.rbpnet.fasta import retain_fasta_transcripts, write_transcript_fasta
 from transcriptml.rbpnet.serialization import write_exons, write_json, write_metadata, write_regions
-from transcriptml.rbpnet.signals import ExonBinIndex, create_signal_store, extract_bam_to_store, write_ip_pooled
+from transcriptml.rbpnet.signals import (
+    INFORMATIVE_READS,
+    ExonBinIndex,
+    create_signal_store,
+    default_read_rna_strand,
+    extract_bam_to_store,
+    write_ip_pooled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +50,12 @@ class PipelineConfig:
     ips: tuple[Sample, ...]
     output_dir: Path
     coordinate_space: str = "mature_transcript"
-    read1_rna_strand: str = "opposite"
+    informative_read: str = "read2"
+    read_rna_strand: str | None = None
+    read1_rna_strand: str | None = None
+    require_proper_pair: bool = True
+    unique_only: bool = True
+    crosslink_shift: int = -1
     min_mapq: int = 1
     exclude_duplicates: bool = True
     signal_compression: str | None = "gzip"
@@ -87,8 +99,18 @@ def preprocess_eclip(config: PipelineConfig) -> dict:
         raise ValueError("at least one IP BAM is required")
     if config.sminput.role != "sminput" or any(sample.role != "ip" for sample in config.ips):
         raise ValueError("sample roles must be one 'sminput' followed by one or more 'ip' samples")
-    if config.read1_rna_strand not in {"opposite", "same", "unstranded"}:
-        raise ValueError("read1_rna_strand must be opposite, same, or unstranded")
+    if config.informative_read not in INFORMATIVE_READS:
+        raise ValueError(
+            f"informative_read must be one of {', '.join(INFORMATIVE_READS)}; got {config.informative_read!r}"
+        )
+    if config.read_rna_strand is not None:
+        resolved_orientation = config.read_rna_strand
+    elif config.read1_rna_strand is not None:
+        resolved_orientation = config.read1_rna_strand
+    else:
+        resolved_orientation = default_read_rna_strand(config.informative_read)
+    if resolved_orientation not in {"opposite", "same", "unstranded"}:
+        raise ValueError("read_rna_strand must be opposite, same, or unstranded")
     if config.coordinate_space not in COORDINATE_SPACES:
         raise ValueError(
             f"coordinate_space must be one of {', '.join(COORDINATE_SPACES)}"
@@ -152,16 +174,21 @@ def preprocess_eclip(config: PipelineConfig) -> dict:
                 store["counts"],
                 transcripts,
                 index,
-                config.read1_rna_strand,
+                resolved_orientation,
                 config.min_mapq,
                 config.exclude_duplicates,
                 temp_dir=config.output_dir,
+                informative_read=config.informative_read,
+                require_proper_pair=config.require_proper_pair,
+                unique_only=config.unique_only,
+                crosslink_shift=config.crosslink_shift,
                 progress=config.progress,
             )
             sample_qc["bam"] = str(sample.path.resolve())
             sample_qc["role"] = sample.role
-            sample_qc["retained_fraction_of_read1"] = (
-                sample_qc["retained"] / sample_qc["read1_seen"] if sample_qc["read1_seen"] else 0.0
+            sample_qc["retained_fraction_of_informative_reads"] = (
+                sample_qc["retained"] / sample_qc["informative_reads_seen"]
+                if sample_qc["informative_reads_seen"] else 0.0
             )
             sample_qc["retained_fraction_of_passing_filters"] = (
                 sample_qc["retained"] / sample_qc["passing_filters"]
@@ -184,19 +211,25 @@ def preprocess_eclip(config: PipelineConfig) -> dict:
         for region in tx.regions:
             region_counts[region.label] = region_counts.get(region.label, 0) + region.end - region.start
     assignment = (
-        "unique strand-compatible selected gene at read1 5-prime aligned base, with all "
-        "reference-consuming CIGAR operations contained in the full gene span; intronic "
-        "alignments and non-annotated splice junctions inside that span are permitted"
+        f"unique strand-compatible selected gene at {config.informative_read} 5-prime aligned base "
+        f"(crosslink_shift={config.crosslink_shift}), with all reference-consuming CIGAR operations "
+        "contained in the full gene span; intronic alignments and non-annotated splice junctions "
+        "inside that span are permitted"
         if config.coordinate_space == "gene"
-        else "unique strand-compatible mature transcript at read1 5-prime aligned base, "
-        "with all aligned CIGAR segments compatible with selected exons and junctions"
+        else f"unique strand-compatible mature transcript at {config.informative_read} 5-prime aligned base "
+        f"(crosslink_shift={config.crosslink_shift}), with all aligned CIGAR segments compatible "
+        "with selected exons and junctions"
     )
     qc = {
         "format_version": "1",
         "pipeline_version": __version__,
         "configuration": {
             "coordinate_space": config.coordinate_space,
-            "read1_rna_strand": config.read1_rna_strand,
+            "informative_read": config.informative_read,
+            "read_rna_strand": resolved_orientation,
+            "require_proper_pair": config.require_proper_pair,
+            "unique_only": config.unique_only,
+            "crosslink_shift": config.crosslink_shift,
             "min_mapq": config.min_mapq,
             "exclude_duplicates": config.exclude_duplicates,
             "signal_compression": config.signal_compression,
@@ -249,7 +282,7 @@ def preprocess_eclip(config: PipelineConfig) -> dict:
                 "name": sample.name,
                 "role": sample.role,
                 "effective_library_size": bam_qc[sample.name]["retained"],
-                "effective_library_size_count_type": "retained_read1_5prime_events",
+                "effective_library_size_count_type": f"retained_{config.informative_read}_crosslink_events",
             }
             for sample in samples
         ],
@@ -264,7 +297,8 @@ def preprocess_eclip(config: PipelineConfig) -> dict:
             "cpm_formula": "window_count / effective_library_size * 1e6",
             "sample_denominator_field": "samples[].effective_library_size",
             "effective_library_size_definition": (
-                "retained read1 5-prime events used to construct the selected-coordinate-space signal track"
+                f"retained {config.informative_read} crosslink events used to construct "
+                "the selected-coordinate-space signal track"
             ),
             "pooled_ip_denominator": "sum of effective_library_size over IP source samples",
         },

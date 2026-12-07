@@ -344,6 +344,7 @@ def build_saluki_dataset_from_gtf(
     length: int = DEFAULT_SALUKI_LENGTH,
     truncate_from: str = "5prime",
     mrna_only: bool = False,
+    include_stop_codon_in_cds: bool = True,
     metadata_cols: Sequence[str] | None = None,
     split_col: str | None = None,
     delimiter: str | None = None,
@@ -499,7 +500,11 @@ def build_saluki_dataset_from_gtf(
                 # Identifies codon positions
                 # Gets any and all metadata
                 # Stores it in TranscriptRecord object
-            record = transcript_record_from_feature(features_by_id[tid], fasta)
+            record = transcript_record_from_feature(
+                features_by_id[tid],
+                fasta,
+                include_stop_codon_in_cds=include_stop_codon_in_cds,
+            )
             X[i] = encode_saluki_transcript(
                 record.sequence,
                 length=int(length),
@@ -560,6 +565,7 @@ def build_saluki_dataset_from_gtf(
             "length": int(length),
             "truncate_from": truncate_from,
             "mrna_only": bool(mrna_only),
+            "include_stop_codon_in_cds": bool(include_stop_codon_in_cds),
             "n_requested_targets": len(target_rows) if target_rows is not None else None,
             "n_missing_transcripts": n_missing_gtf_transcripts,
             "n_missing_gtf_transcripts": n_missing_gtf_transcripts,

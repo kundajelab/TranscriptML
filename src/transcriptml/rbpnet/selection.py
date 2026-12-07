@@ -65,6 +65,7 @@ class SelectionConfig:
     negative_fdr: float = 0.05
     negative_max_log2_ratio: float = -0.5
     stitch_gap: int = 0
+    max_stitched_span: int | None = 200
 
 
 @dataclass(frozen=True)
@@ -642,12 +643,17 @@ def _peak_gray_negative_rows(
                 state = "confident_negative"
             else:
                 state = "gray"
+            within_max_span = True
+            if current is not None and config.max_stitched_span is not None:
+                merged_end = max(current["end"], int(row["tx_end"]))
+                within_max_span = (merged_end - current["start"]) <= int(config.max_stitched_span)
             compatible = (
                 current is not None
                 and current["transcript_id"] == row["transcript_id"]
                 and current["state"] == state
                 and current["region_type"] == row["region_type"]
                 and int(row["tx_start"]) <= current["end"] + config.stitch_gap
+                and within_max_span
             )
             if not compatible:
                 flushed = flush_current()
@@ -692,6 +698,8 @@ def _validate_config(config: SelectionConfig) -> None:
     if min(config.original_min_count, config.original_min_height, config.min_total_count,
            config.min_sminput_count, config.min_ip_count, config.stitch_gap) < 0:
         raise ValueError("count thresholds and stitch_gap must be non-negative")
+    if config.max_stitched_span is not None and int(config.max_stitched_span) <= 0:
+        raise ValueError("max_stitched_span must be positive or None")
     if config.min_sminput_tpm < 0:
         raise ValueError("min_sminput_tpm must be non-negative")
     if config.poisson_null not in POISSON_NULLS:

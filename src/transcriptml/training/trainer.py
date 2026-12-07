@@ -16,11 +16,17 @@ from transcriptml.data.bundle import DatasetBundle, load_bundle
 from transcriptml.data.controls import apply_sequence_controls_to_bundle
 from transcriptml.devices import resolve_device
 from transcriptml.models.common import squeeze_prediction
-from transcriptml.models.registry import build_model, normalize_model_config, save_checkpoint
+from transcriptml.models.registry import (
+    _strip_module_prefix,
+    _torch_load,
+    build_model,
+    normalize_model_config,
+    save_checkpoint,
+)
 from transcriptml.plotting.training import plot_training_history
 from transcriptml.training.evaluation import evaluate_model, predict_to_csv
 from transcriptml.training.losses import TrainingLoss, build_training_loss
-from transcriptml.training.metrics import pearson_corr
+from transcriptml.training.metrics import mse, pearson_corr
 from transcriptml.training.optim import SchedulerBundle, build_optimizer, build_scheduler
 from transcriptml.training.splits import normalize_splits, predefined_split_indices, random_split_indices
 from transcriptml.progress import ProgressReporter, log_progress
@@ -533,12 +539,12 @@ def _monitor_improved(
     monitors: Sequence[str],
     best_metrics: Mapping[str, float | None],
 ) -> tuple[bool, dict[str, float]]:
-    """Return whether any monitored metric improved over the current best epoch.
+    """Return whether any monitored metric improved over its best-ever value.
 
     Args:
         row: Current epoch metrics keyed by metric name.
         monitors: Metric names to compare against ``best_metrics``.
-        best_metrics: Previous best values for each monitored metric.
+        best_metrics: Best-ever values recorded for each monitored metric.
     """
 
     missing_monitors = [name for name in monitors if name not in row]
@@ -547,6 +553,33 @@ def _monitor_improved(
     values = {name: float(row[name]) for name in monitors}
     improved = any(_is_better(values[name], best_metrics[name], name) for name in monitors)
     return improved, values
+
+
+def _update_best_metrics(
+    best_metrics: Mapping[str, float | None],
+    monitor_values: Mapping[str, float],
+    monitors: Sequence[str],
+) -> dict[str, float | None]:
+    """Update each monitored metric independently when it beats its best-ever value."""
+
+    updated = dict(best_metrics)
+    for name in monitors:
+        value = float(monitor_values[name])
+        if _is_better(value, updated.get(name), name):
+            updated[name] = value
+    return updated
+
+
+def _in_checkpoint_warmup(model: nn.Module, *, epoch: int, total_epochs: int) -> bool:
+    """Return whether ``best.pt`` selection should wait for branch warmup to finish."""
+
+    warmup_end = int(getattr(model, "warmup_end_epoch", 0))
+    warmup_start = int(getattr(model, "warmup_start_epoch", 0))
+    if warmup_end > 0 and total_epochs >= warmup_end:
+        return epoch < warmup_end
+    if warmup_start > 0 and total_epochs > warmup_start:
+        return epoch <= warmup_start
+    return False
 
 
 def train_model(bundle: DatasetBundle, config: TrainConfig | Mapping[str, Any]) -> dict[str, Any]:
@@ -702,7 +735,10 @@ def train_model(bundle: DatasetBundle, config: TrainConfig | Mapping[str, Any]) 
             "val_pearson": val_metrics["pearson"],
         }
         history.append(row)
+        checkpoint_warmup = _in_checkpoint_warmup(model, epoch=epoch, total_epochs=cfg.epochs)
         improved, monitor_values = _monitor_improved(row, monitors, best_metrics)
+        if checkpoint_warmup:
+            improved = False
         if cfg.debug_epoch_predictions:
             debug_train_metrics = _run_loader(
                 model,
@@ -749,7 +785,7 @@ def train_model(bundle: DatasetBundle, config: TrainConfig | Mapping[str, Any]) 
             "lr_scheduler_config": scheduler_bundle.config,
         }
         if improved:
-            best_metrics = dict(monitor_values)
+            best_metrics = _update_best_metrics(best_metrics, monitor_values, monitors)
             best_epoch = epoch
             stale = 0
             save_checkpoint(
@@ -762,7 +798,7 @@ def train_model(bundle: DatasetBundle, config: TrainConfig | Mapping[str, Any]) 
                 extra=checkpoint_extra,
             )
         else:
-            if int(getattr(model, "warmup_end_epoch", 0)) > epoch:
+            if checkpoint_warmup or int(getattr(model, "warmup_end_epoch", 0)) > epoch:
                 stale = 0
             else:
                 stale += 1
@@ -798,12 +834,21 @@ def train_model(bundle: DatasetBundle, config: TrainConfig | Mapping[str, Any]) 
     )
     (out / "splits.json").write_text(json.dumps(splits, indent=2), encoding="utf-8")
 
-    # Well there's a chance there is none, so kind of weird...
-    # Not that a user should ever not want to include a test split
+    best_ckpt = out / "best.pt"
+    if best_ckpt.exists():
+        best_payload = _torch_load(best_ckpt, map_location="cpu")
+        model.load_state_dict(_strip_module_prefix(best_payload["state_dict"]))
+        model.to(device)
+        log_progress(
+            f"training: reloaded best.pt (epoch {best_epoch}) for test evaluation",
+            enabled=cfg.progress,
+        )
+
     log_progress("training: evaluating test split", enabled=cfg.progress)
+    test_indices = [int(i) for i in splits.get("test", [])]
     test_loader = _loader(
         dataset,
-        splits.get("test", []),
+        test_indices,
         cfg.batch_size,
         shuffle=False,
         num_workers=cfg.num_workers,
@@ -817,24 +862,31 @@ def train_model(bundle: DatasetBundle, config: TrainConfig | Mapping[str, Any]) 
         optimizer=None,
         target_metrics=has_targets,
         progress=cfg.progress,
-        progress_label="test loss",
+        progress_label="test",
+        return_predictions=True,
     )
-    test_result = evaluate_model(
-        model,
-        bundle,
-        indices=splits.get("test", []),
-        batch_size=cfg.batch_size,
-        device=device,
-        progress=cfg.progress,
+    test_preds = np.asarray(test_loss_metrics.get("predictions", []), dtype=np.float32).reshape(-1)
+    test_targets_raw = test_loss_metrics.get("targets")
+    test_targets = (
+        None
+        if test_targets_raw is None
+        else np.asarray(test_targets_raw, dtype=np.float32).reshape(-1)
     )
-    if splits.get("test"):
-        ids = [bundle.ids[int(i)] for i in test_result["indices"]]
+    if has_targets:
+        targets_eval = np.asarray(bundle.y[test_indices], dtype=np.float32) if test_targets is None else test_targets
+        test_mse: float | None = mse(targets_eval, test_preds)
+        test_pearson: float | None = pearson_corr(targets_eval, test_preds)
+    else:
+        test_mse = None
+        test_pearson = None
+    if test_indices:
+        ids = [bundle.ids[i] for i in test_indices]
         predict_to_csv(
             out / "test_predictions.csv",
             ids=ids,
-            predictions=test_result["predictions"],
-            targets=test_result.get("targets"),
-            indices=test_result["indices"],
+            predictions=test_preds,
+            targets=test_targets,
+            indices=test_indices,
         )
     summary = {
         "best_epoch": best_epoch,
@@ -851,8 +903,8 @@ def train_model(bundle: DatasetBundle, config: TrainConfig | Mapping[str, Any]) 
         "fold": cfg.fold,
         "split_counts": split_counts,
         "test_loss": test_loss_metrics.get("loss"),
-        "test_mse": test_result.get("loss"),
-        "test_pearson": test_result.get("pearson"),
+        "test_mse": test_mse,
+        "test_pearson": test_pearson,
     }
     if cfg.debug_epoch_predictions:
         summary["debug_epoch_predictions"] = str(debug_predictions_path)

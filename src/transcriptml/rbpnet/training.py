@@ -15,7 +15,13 @@ from torch.utils.data import DataLoader, Subset
 from transcriptml.data.bundle import DatasetBundle
 from transcriptml.devices import resolve_device
 from transcriptml.models.rbpnet import RBPNet
-from transcriptml.models.registry import build_model, normalize_model_config, save_checkpoint
+from transcriptml.models.registry import (
+    _strip_module_prefix,
+    _torch_load,
+    build_model,
+    normalize_model_config,
+    save_checkpoint,
+)
 from transcriptml.plotting.training import plot_training_history
 from transcriptml.progress import ProgressReporter, log_progress
 from transcriptml.rbpnet.dataset import (
@@ -546,7 +552,9 @@ def train_rbpnet_model(bundle: DatasetBundle, cfg) -> dict[str, Any]:
             "receptive_field": model.receptive_field,
         }
         if improved:
-            best_values = values
+            for name in monitors:
+                if _is_better(values[name], best_values[name], name):
+                    best_values[name] = values[name]
             best_epoch = epoch
             stale = 0
             save_checkpoint(
@@ -582,6 +590,16 @@ def train_rbpnet_model(bundle: DatasetBundle, cfg) -> dict[str, Any]:
         )
         if int(cfg.patience) >= 0 and stale > int(cfg.patience):
             break
+
+    best_ckpt = out / "best.pt"
+    if best_ckpt.exists():
+        best_payload = _torch_load(best_ckpt, map_location="cpu")
+        model.load_state_dict(_strip_module_prefix(best_payload["state_dict"]))
+        model.to(device)
+        log_progress(
+            f"rbpnet training: reloaded best.pt (epoch {best_epoch}) for test evaluation",
+            enabled=cfg.progress,
+        )
 
     test_loader = _loader(
         eval_dataset,

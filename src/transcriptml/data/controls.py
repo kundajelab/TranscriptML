@@ -385,7 +385,15 @@ def normalize_sequence_control_config(config: object) -> SequenceControlConfig:
     if isinstance(cds_channel, str) and cds_channel.isdigit():
         cds_channel = int(cds_channel)
 
-    if any(key in config for key in ("operation", "type", "op")):
+    _TOP_LEVEL_META_KEYS = frozenset(
+        {"enabled", "seed", "ablation_seed", "save", "save_dir", "cds_channel", "operations"}
+    )
+    _SINGLE_OP_KEYS = frozenset(
+        {"operation", "type", "op", "regions", "region", "shift", "frameshift", "frame_shift", "amount"}
+    )
+
+    is_single_op = any(key in config for key in ("operation", "type", "op"))
+    if is_single_op:
         entries.append(_operation_from_entry(config))
 
     raw_operations = config.get("operations")
@@ -397,52 +405,60 @@ def normalize_sequence_control_config(config: object) -> SequenceControlConfig:
                 raise TypeError("sequence_controls.operations entries must be mappings")
             entries.append(_operation_from_entry(entry))
 
-    shortcut_keys: tuple[tuple[str, OperationName], ...] = (
-        ("shuffle_nucleotides", "shuffle_nucleotides"),
-        ("shuffle_nt", "shuffle_nucleotides"),
-        ("permute_nucleotides", "shuffle_nucleotides"),
-        ("shuffle_codons", "shuffle_codons"),
-        ("codon_shuffle", "shuffle_codons"),
-        ("permute_codons", "shuffle_codons"),
-        ("randomize_nucleotides", "randomize_nucleotides"),
-        ("randomize_nt", "randomize_nucleotides"),
-        ("random_nucleotides", "randomize_nucleotides"),
-        ("replace_random", "randomize_nucleotides"),
-        ("cds_frameshift", "cds_frameshift"),
-        ("cds_frame_shift", "cds_frameshift"),
-    )
-    for key, operation in shortcut_keys:
-        if key not in config:
+    unknown_keys: list[str] = []
+    for raw_key, value in config.items():
+        key_str = str(raw_key)
+        if key_str in _TOP_LEVEL_META_KEYS:
             continue
-        if operation == "cds_frameshift":
-            value = config[key]
+        if is_single_op and key_str in _SINGLE_OP_KEYS:
+            continue
+
+        normalized_alias = key_str.strip().lower().replace("-", "_").replace(" ", "_")
+        operation = _OPERATION_ALIASES.get(normalized_alias)
+        if operation is not None:
+            if operation == "cds_frameshift":
+                if value is False or value is None:
+                    continue
+                if isinstance(value, MappingABC) and value.get("enabled", True) is False:
+                    continue
+                regions = _regions_from_value(
+                    value.get("regions", value.get("region", True)) if isinstance(value, MappingABC) else True,
+                    default_regions=_ALL_REGIONS_BY_OPERATION[operation],
+                    all_regions=_ALL_REGIONS_BY_OPERATION[operation],
+                )
+                entries.append(
+                    SequenceControlOperation(
+                        operation=operation,
+                        regions=regions,
+                        shift=_frameshift_from_value(value),
+                    )
+                )
+                continue
             regions = _regions_from_value(
-                value.get("regions", value.get("region", True)) if isinstance(value, MappingABC) else True,
+                value,
                 default_regions=_ALL_REGIONS_BY_OPERATION[operation],
                 all_regions=_ALL_REGIONS_BY_OPERATION[operation],
             )
-            entries.append(
-                SequenceControlOperation(
-                    operation=operation,
-                    regions=regions,
-                    shift=_frameshift_from_value(value),
-                )
-            )
+            entries.append(SequenceControlOperation(operation=operation, regions=regions))
             continue
-        regions = _regions_from_value(
-            config[key],
-            default_regions=_ALL_REGIONS_BY_OPERATION[operation],
-            all_regions=_ALL_REGIONS_BY_OPERATION[operation],
-        )
-        entries.append(SequenceControlOperation(operation=operation, regions=regions))
 
-    for raw_key, value in config.items():
-        region = _LEGACY_REGION_KEYS.get(_control_key(str(raw_key)))
-        if region is None:
+        region = _LEGACY_REGION_KEYS.get(_control_key(key_str))
+        if region is not None:
+            legacy = _legacy_operation(region, value)
+            if legacy is not None:
+                entries.append(legacy)
             continue
-        legacy = _legacy_operation(region, value)
-        if legacy is not None:
-            entries.append(legacy)
+
+        unknown_keys.append(key_str)
+
+    if unknown_keys:
+        raise ValueError(
+            "Unknown sequence_controls key(s): "
+            f"{', '.join(sorted(unknown_keys))}. "
+            "Use 'operations', a supported operation alias (e.g. shuffle_nucleotides, "
+            "shuffle_codons, randomize_nucleotides, cds_frameshift), or a legacy "
+            "*_ablation region key."
+        )
 
     return SequenceControlConfig(
         operations=_merge_operations(entries),

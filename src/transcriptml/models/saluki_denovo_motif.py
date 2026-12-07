@@ -431,6 +431,8 @@ class DeNovoMotifScannerBranch(nn.Module):
         codon_ch = x[:, 4, :]
         has_cds = (codon_ch > 0.5).any(dim=-1)  # (B,)
         cds_end_raw = torch.where(codon_ch > 0.5, pos, -10).amax(dim=-1) + 3
+        # Sequences without any CDS mark (e.g. noncoding or 5'-truncated to pure 3' UTR) intentionally
+        # leave the 3' UTR branch inactive because the trunk already sees the sequence without CDS/5'UTR noise.
         cds_end = torch.where(has_cds, cds_end_raw, torch.full_like(cds_end_raw, L))  # (B,)
 
         utr3_struct = (pos >= cds_end.unsqueeze(1)).to(dtype)  # (B, L)
@@ -583,9 +585,10 @@ class DeNovoMotifScannerBranch(nn.Module):
                 (torch.exp(-d_stop / tau).expand(B, 1, L_crop)) * in_utr3_crop
                 for tau in self._POS_LOCAL_STOP_TAUS
             ]
-            # Normalize AvgPool1d at the stop-codon boundary using detached structural coverage
-            short_cov = self.local_pool_short(in_utr3_crop).clamp_min(1.0 / 33.0)
-            long_cov = self.local_pool_long(in_utr3_crop).clamp_min(1.0 / 97.0)
+            # Normalize AvgPool1d at BOTH the stop-codon and 3' poly(A) boundaries using detached occupied bases
+            occ_detached = utr3_occ.detach()
+            short_cov = self.local_pool_short(occ_detached).clamp_min(1.0 / 33.0)
+            long_cov = self.local_pool_long(occ_detached).clamp_min(1.0 / 97.0)
             local_short = (self.local_pool_short(bases_crop) / short_cov) * in_utr3_crop
             local_long = (self.local_pool_long(bases_crop) / long_cov) * in_utr3_crop
 
@@ -617,7 +620,13 @@ class DeNovoMotifScannerBranch(nn.Module):
                 f"DeNovoMotifScannerBranch expects (B, C>=5, L) SALUKI6 tensor, got {tuple(x.shape)}"
             )
         B, _, L = x.shape
-        hooks_active = bool(self.sparse_relu._backward_hooks) or bool(self.pool_sum_tanh._backward_hooks)
+        hooks_active = any(
+            bool(m._forward_hooks)
+            or bool(m._forward_pre_hooks)
+            or bool(m._backward_hooks)
+            or bool(getattr(m, "_backward_pre_hooks", None))
+            for m in self.modules()
+        )
         if B <= 16 or L <= 512 or hooks_active:
             return self._forward_features_chunk(x)
 
@@ -853,8 +862,10 @@ class SalukiDeNovoMotif(nn.Module):
         if branch_active and self.decouple_trunk_grad:
             yhat = y_trunk.detach() + y_motif
             loss_output = loss_fn(yhat, y_true, aux)
-            trunk_loss = loss_fn(y_trunk, y_true, aux).loss
-            total_loss = loss_output.loss + trunk_loss + self.regularization_loss()
+            total_loss = loss_output.loss + self.regularization_loss()
+            if self.trunk_aux_weight > 0.0:
+                trunk_loss = loss_fn(y_trunk, y_true, aux).loss
+                total_loss = total_loss + self.trunk_aux_weight * trunk_loss
         else:
             yhat = y_trunk + y_motif
             loss_output = loss_fn(yhat, y_true, aux)

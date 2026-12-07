@@ -461,6 +461,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Restrict to transcripts with annotated coding sequences (CDS)",
     )
+    p.add_argument(
+        "--include-stop-codon-in-cds",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Merge GTF stop_codon features into the annotated CDS channel (default: enabled)",
+    )
     p.add_argument("--metadata-cols")
     p.add_argument("--split-col")
     p.add_argument("--delimiter")
@@ -550,7 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--n-references", type=int, default=20)
             p.add_argument("--seed", type=int, default=123)
             p.add_argument("--target", type=int, default=0)
-            p.add_argument("--attribution-batch-size", type=int, default=1)
+            p.add_argument("--attribution-batch-size", type=int, default=20)
             p.add_argument("--confidence-threshold", type=float, default=0.95)
             p.add_argument("--minimum-effect-size", type=float)
             p.add_argument("--zero-atol", type=float, default=1e-6)
@@ -1165,6 +1171,7 @@ def main(argv: list[str] | None = None) -> None:
             length=args.length,
             truncate_from=args.truncate_from,
             mrna_only=args.mrna_only,
+            include_stop_codon_in_cds=args.include_stop_codon_in_cds,
             metadata_cols=_csv_list(args.metadata_cols),
             split_col=args.split_col,
             delimiter=args.delimiter,

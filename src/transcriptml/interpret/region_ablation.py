@@ -877,6 +877,7 @@ def region_ablation(
                 base_channels=base_channels,
                 n_replicates=n_rep,
                 rng=_instance_rng(cfg.seed, instance.seq_index, instance.operation),
+                base_letters=base_letters,
             )
         elif instance.operation == "cds_synonymous":
             mutants = randomize_synonymous_codons_batch(
