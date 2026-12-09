@@ -14,4 +14,5 @@ parse_workflow_args "$@"
 require_no_positional_args
 export_workflow_env
 
+mkdir -p slurm_output
 sbatch --array=0-$((N_FOLDS - 1)) "${SCRIPT_DIR}/motif_ablation_by_fold.sh"

@@ -63,6 +63,7 @@ def _invoke(case, script: str, *arguments: str, **updates: str):
     _, work, env = case
     return subprocess.run(
         ["bash", str(work / script), *arguments],
+        cwd=work,
         env={**env, **updates},
         text=True,
         capture_output=True,
@@ -86,7 +87,7 @@ def test_deep_shap_worker_maps_fold_and_shard(deep_shap_jobs):
     assert args[args.index("--sequence-shards") + 1] == "2"
     assert args[args.index("--reference-strategy") + 1] == "full-mono"
     assert args[args.index("--n-references") + 1] == "20"
-    assert args[args.index("--attribution-batch-size") + 1] == "1"
+    assert args[args.index("--attribution-batch-size") + 1] == "20"
     assert args[args.index("--batch-size") + 1] == "7"
 
 

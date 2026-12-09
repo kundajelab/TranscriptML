@@ -42,6 +42,9 @@ build_region_ablation_args() {
     --batch-size "${PRED_BATCH_SIZE}"
     --mutation-batch-size "${MUTATION_BATCH_SIZE}"
   )
+  if [[ -n "${REGION_ABLATION_BACKEND:-}" ]]; then
+    REGION_ARGS+=(--backend "${REGION_ABLATION_BACKEND}")
+  fi
   if [[ -n "${REGION_JUNCTION_DENSITIES}" ]]; then
     REGION_ARGS+=(--junction-densities "${REGION_JUNCTION_DENSITIES}")
   fi

@@ -14,7 +14,50 @@
 _TRANSCRIPTML_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_CONFIG_DIR="${SCRIPT_CONFIG_DIR:-${_TRANSCRIPTML_SCRIPT_DIR}}"
 
+_record_cli_lock() {
+  local var_name
+  for var_name in "$@"; do
+    case " ${TRANSCRIPTML_CLI_LOCKED_VARS:-} " in
+      *" ${var_name} "*) ;;
+      *) TRANSCRIPTML_CLI_LOCKED_VARS="${TRANSCRIPTML_CLI_LOCKED_VARS:+${TRANSCRIPTML_CLI_LOCKED_VARS} }${var_name}" ;;
+    esac
+  done
+}
+
+_source_run_config_with_locks() {
+  local cfg_path="$1"
+  local -a _locked_names=()
+  local -a _locked_vals=()
+  local -a _locked_is_set=()
+  local _v _i
+  if [[ -n "${TRANSCRIPTML_CLI_LOCKED_VARS:-}" ]]; then
+    read -r -a _locked_names <<< "${TRANSCRIPTML_CLI_LOCKED_VARS}"
+    for _v in "${_locked_names[@]}"; do
+      if [[ -n "${!_v+x}" ]]; then
+        _locked_is_set+=("1")
+        _locked_vals+=("${!_v}")
+      else
+        _locked_is_set+=("0")
+        _locked_vals+=("")
+      fi
+    done
+  fi
+  source "${cfg_path}"
+  for ((_i = 0; _i < ${#_locked_names[@]}; _i++)); do
+    _v="${_locked_names[$_i]}"
+    if [[ "${_locked_is_set[$_i]}" == "1" ]]; then
+      printf -v "${_v}" '%s' "${_locked_vals[$_i]}"
+    else
+      unset "${_v}"
+    fi
+  done
+}
+
+_ENV_PRE_CV_MODEL="${CV_MODEL:-}"
+
 # Advanced option: source another shell config before applying defaults below.
+# Exported CLI/snapshot overrides recorded in TRANSCRIPTML_CLI_LOCKED_VARS are preserved
+# when compute-node jobs re-source this file.
 if [[ -n "${TRANSCRIPTML_RUN_CONFIG:-}" ]]; then
   if [[ ! -f "${TRANSCRIPTML_RUN_CONFIG}" ]]; then
     echo "TRANSCRIPTML_RUN_CONFIG does not exist: ${TRANSCRIPTML_RUN_CONFIG}" >&2
@@ -22,7 +65,7 @@ if [[ -n "${TRANSCRIPTML_RUN_CONFIG:-}" ]]; then
   fi
   TRANSCRIPTML_RUN_CONFIG_DIR="$(cd "$(dirname "${TRANSCRIPTML_RUN_CONFIG}")" && pwd)"
   TRANSCRIPTML_RUN_CONFIG="${TRANSCRIPTML_RUN_CONFIG_DIR}/$(basename "${TRANSCRIPTML_RUN_CONFIG}")"
-  source "${TRANSCRIPTML_RUN_CONFIG}"
+  _source_run_config_with_locks "${TRANSCRIPTML_RUN_CONFIG}"
 else
   TRANSCRIPTML_RUN_CONFIG_DIR=""
 fi
@@ -58,9 +101,9 @@ fi
 # ---------------------------------------------------------------------------
 # User settings: data-processing inputs for build_saluki_gtf.sh.
 # ---------------------------------------------------------------------------
-GTF="${GTF:-/oak/stanford/groups/akundaje/isvock/genomes/Hsap/MANE_SELECT.GRCh38.v1.4.refseq.gtf}"
-FASTA="${FASTA:-/oak/stanford/groups/akundaje/isvock/genomes/Hsap/hg38.fa}"
-TARGETS="${TARGETS:-oak/stanford/groups/akundaje/isvock/Data_RNAdegNet/RDC_TTDB/all_cells_avg_MANE.csv}}"
+GTF="${GTF:-${OAK:-/oak/stanford/groups/akundaje}/isvock/genomes/Hsap/MANE_SELECT.GRCh38.v1.4.refseq.gtf}"
+FASTA="${FASTA:-${OAK:-/oak/stanford/groups/akundaje}/isvock/genomes/Hsap/hg38.fa}"
+TARGETS="${TARGETS:-${OAK:-/oak/stanford/groups/akundaje}/isvock/Data_RNAdegNet/RDC_TTDB/all_cells_avg_MANE.csv}"
 TARGET_ID_COL="${TARGET_ID_COL:-transcript_id}"
 TARGET_COL="${TARGET_COL:-log_kdeg}"
 SPLIT_COL="${SPLIT_COL:-}"
@@ -92,7 +135,8 @@ _PRE_CV_MODEL="${CV_MODEL:-}"
 _PRE_BASE_TRAIN_CONFIG="${BASE_TRAIN_CONFIG:-}"
 
 RUN_NAME="${RUN_NAME:-RDC_TTDB_All_SalukiExact}"
-RUN_ROOT="${RUN_ROOT:-/scratch/users/${USER:-user}/RNAStability/TranscriptML/${RUN_NAME}}"
+RUN_PARENT_DIR="${RUN_PARENT_DIR:-${SCRATCH:-/scratch/users/${USER:-user}}/RNAStability/TranscriptML}"
+RUN_ROOT="${RUN_ROOT:-${RUN_PARENT_DIR}/${RUN_NAME}}"
 DATASET_DIR="${DATASET_DIR:-${RUN_ROOT}/data/saluki}"
 EXP_NAME="${EXP_NAME:-}"
 EXPERIMENTS_DIR="${EXPERIMENTS_DIR:-${RUN_ROOT}/experiments}"
@@ -128,7 +172,7 @@ CODON_ISM_MAX_CONCURRENT="${CODON_ISM_MAX_CONCURRENT:-20}"
 
 # Runtime settings.
 PRED_BATCH_SIZE="${PRED_BATCH_SIZE:-128}"
-MUTATION_BATCH_SIZE="${MUTATION_BATCH_SIZE:-512}"
+MUTATION_BATCH_SIZE="${MUTATION_BATCH_SIZE:-128}"
 DEVICE="${DEVICE:-cuda}"
 
 # DeepLIFT/SHAP settings. DEEP_SHAP_RUN_NAME controls the directory below
@@ -142,7 +186,7 @@ DEEP_SHAP_CHECKPOINT_NAME="${DEEP_SHAP_CHECKPOINT_NAME:-best.pt}"
 DEEP_SHAP_N_REFERENCES="${DEEP_SHAP_N_REFERENCES:-20}"
 DEEP_SHAP_SEED="${DEEP_SHAP_SEED:-123}"
 DEEP_SHAP_TARGET="${DEEP_SHAP_TARGET:-0}"
-DEEP_SHAP_ATTRIBUTION_BATCH_SIZE="${DEEP_SHAP_ATTRIBUTION_BATCH_SIZE:-1}"
+DEEP_SHAP_ATTRIBUTION_BATCH_SIZE="${DEEP_SHAP_ATTRIBUTION_BATCH_SIZE:-20}"
 DEEP_SHAP_CONFIDENCE_THRESHOLD="${DEEP_SHAP_CONFIDENCE_THRESHOLD:-0.95}"
 DEEP_SHAP_MINIMUM_EFFECT_SIZE="${DEEP_SHAP_MINIMUM_EFFECT_SIZE:-}"
 DEEP_SHAP_ZERO_ATOL="${DEEP_SHAP_ZERO_ATOL:-1e-6}"
@@ -180,6 +224,7 @@ REGION_ABLATION_N="${REGION_ABLATION_N:-100}"
 REGION_JUNCTION_COUNTS="${REGION_JUNCTION_COUNTS:-1,5,10,15,20,25,30,35,40,45,50}"
 REGION_JUNCTION_MIN_SPACING="${REGION_JUNCTION_MIN_SPACING:-25}"
 REGION_ABLATION_SEED="${REGION_ABLATION_SEED:-123}"
+REGION_ABLATION_BACKEND="${REGION_ABLATION_BACKEND:-transcriptml}"
 if ! declare -p REGION_ABLATION_N_FOR >/dev/null 2>&1; then
   REGION_ABLATION_N_FOR=()
 fi
@@ -250,16 +295,17 @@ parse_motif_epistasis_spec() {
 if ! declare -p MOTIF_ABLATION_SPECS >/dev/null 2>&1; then
   MOTIF_ABLATION_SPECS=(
     "PRE|UGUA[A|U|C]AUA"
-    "ARE_nonamer|UUAUUUAUU"
-    "DRACH|GGACU"
+    "ARE_heptamer|UAUUUAU"
     "let7_7mer_m8|CUACCUC"
     "miR16_7mer_m8|UGCUGCU"
-    "GRE|UGUUUGUUUGU"
     "mir19_7mer_m8|UUUGCAC"
     "mir17_7mer_m8|GCACUUU"
     "mir29_7mer_m8|UGGUGCU"
-    "mir15_7mer_m8|UGCUGCU"
-    "mir130_7mer_m8|UGCACUA"
+    "mir130_7mer_m8|UUGCACU"
+    "miR92a_7mer_m8|GUGCAAU"
+    "miR181a_7mer_m8|UGAAUGU"
+    "GRE|UGUUUGUUUGU"
+    "PCBP_Crich|CCCUCCC"
     "random_ctl1|GCGUCC"
     "random_ctl2|CGCGA"
   )
@@ -281,6 +327,7 @@ MOTIF_SEED="${MOTIF_SEED:-123}"
 MAX_EPISTASIS_PAIRS="${MAX_EPISTASIS_PAIRS:-10000}"
 
 _WORKFLOW_INITIAL_PWD="${PWD}"
+_INITIAL_RUN_NAME="${RUN_NAME}"
 _DEFAULT_RUN_ROOT="${RUN_ROOT}"
 _DEFAULT_DATASET_DIR="${DATASET_DIR}"
 _DEFAULT_EXPERIMENTS_DIR="${EXPERIMENTS_DIR}"
@@ -290,6 +337,11 @@ _DEFAULT_SWEEP_ROOT="${SWEEP_ROOT}"
 _DEFAULT_SWEEP_TABLE="${SWEEP_TABLE}"
 _DEFAULT_INTERPRET_ROOT="${INTERPRET_ROOT}"
 _DEFAULT_INTERPRET_DATASET_DIR="${INTERPRET_DATASET_DIR}"
+if [[ -z "${_PRE_INTERPRET_DATASET_DIR}" && "${INTERPRET_DATASET_DIR}" == "${DATASET_DIR}" ]]; then
+  _INTERPRET_TRACKS_DATASET_DIR=1
+else
+  _INTERPRET_TRACKS_DATASET_DIR=0
+fi
 _DEFAULT_TRAIN_OUTPUT_ROOT="${TRAIN_OUTPUT_ROOT}"
 _DEFAULT_MODEL_DIR="${MODEL_DIR}"
 _DEFAULT_EVAL_DIR="${EVAL_DIR}"
@@ -371,7 +423,13 @@ except Exception:
 }
 
 _resolve_cv_model_from_config() {
-  if [[ "${_CLI_SET_CV_MODEL}" == "1" || -n "${_PRE_CV_MODEL}" || "${CV_MODEL}" != "${_DEFAULT_CV_MODEL}" ]]; then
+  if [[ "${_CLI_SET_CV_MODEL}" == "1" ]]; then
+    return 0
+  fi
+  if [[ "${_CLI_SET_BASE_TRAIN_CONFIG}" != "1" ]] && { [[ -n "${_PRE_CV_MODEL}" ]] || [[ "${CV_MODEL}" != "${_DEFAULT_CV_MODEL}" ]]; }; then
+    return 0
+  fi
+  if [[ "${_CLI_SET_BASE_TRAIN_CONFIG}" == "1" && -n "${_ENV_PRE_CV_MODEL}" ]]; then
     return 0
   fi
   if [[ -f "${BASE_TRAIN_CONFIG}" ]]; then
@@ -380,19 +438,29 @@ _resolve_cv_model_from_config() {
     if [[ -n "${extracted}" ]]; then
       CV_MODEL="${extracted}"
       _DEFAULT_CV_MODEL="${CV_MODEL}"
+      if [[ "${_CLI_SET_BASE_TRAIN_CONFIG}" == "1" ]]; then
+        _record_cli_lock CV_MODEL
+      fi
     fi
   fi
 }
 
 _resolve_workflow_paths() {
-  if [[ "${_CLI_SET_RUN_ROOT}" == "0" ]] && { [[ "${_CLI_SET_RUN_NAME}" == "1" ]] || [[ -z "${_PRE_RUN_ROOT}" && "${RUN_ROOT}" == "${_DEFAULT_RUN_ROOT}" ]]; }; then
-    RUN_ROOT="/scratch/users/${USER:-user}/RNAStability/TranscriptML/${RUN_NAME}"
+  if [[ "${_CLI_SET_RUN_ROOT}" == "0" ]] && { [[ "${_CLI_SET_RUN_NAME}" == "1" ]] || [[ -z "${_PRE_RUN_ROOT}" && "${RUN_NAME}" != "${_INITIAL_RUN_NAME}" ]]; }; then
+    if [[ "${_DEFAULT_RUN_ROOT}" == */"${_INITIAL_RUN_NAME}" ]]; then
+      RUN_ROOT="${_DEFAULT_RUN_ROOT%/"${_INITIAL_RUN_NAME}"}/${RUN_NAME}"
+    else
+      RUN_ROOT="${RUN_PARENT_DIR}/${RUN_NAME}"
+    fi
+    _record_cli_lock RUN_ROOT
   fi
   if [[ "${_CLI_SET_DATASET_DIR}" == "0" ]] && { [[ "${_CLI_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_DATASET_DIR}" && "${DATASET_DIR}" == "${_DEFAULT_DATASET_DIR}" ]]; }; then
     DATASET_DIR="${RUN_ROOT}/data/saluki"
+    if [[ "${_CLI_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock DATASET_DIR; fi
   fi
   if [[ "${_CLI_SET_EXPERIMENTS_DIR}" == "0" ]] && { [[ "${_CLI_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_EXPERIMENTS_DIR}" && "${EXPERIMENTS_DIR}" == "${_DEFAULT_EXPERIMENTS_DIR}" ]]; }; then
     EXPERIMENTS_DIR="${RUN_ROOT}/experiments"
+    if [[ "${_CLI_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock EXPERIMENTS_DIR; fi
   fi
   if [[ "${_CLI_SET_EXP_ROOT}" == "0" ]] && { [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_EXP_ROOT}" && "${EXP_ROOT}" == "${_DEFAULT_EXP_ROOT}" ]]; }; then
     if [[ -n "${EXP_NAME}" ]]; then
@@ -400,36 +468,51 @@ _resolve_workflow_paths() {
     else
       EXP_ROOT="${RUN_ROOT}"
     fi
+    if [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock EXP_ROOT; fi
   fi
   if [[ "${_CLI_SET_CV_ROOT}" == "0" ]] && { [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_CV_ROOT}" && "${CV_ROOT}" == "${_DEFAULT_CV_ROOT}" ]]; }; then
     CV_ROOT="${EXP_ROOT}/cv10"
+    if [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock CV_ROOT; fi
   fi
   if [[ "${_CLI_SET_SWEEP_ROOT}" == "0" ]] && { [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_SWEEP_ROOT}" && "${SWEEP_ROOT}" == "${_DEFAULT_SWEEP_ROOT}" ]]; }; then
     SWEEP_ROOT="${EXP_ROOT}/hparam_sweep"
+    if [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock SWEEP_ROOT; fi
   fi
   if [[ "${_CLI_SET_INTERPRET_ROOT}" == "0" ]] && { [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_INTERPRET_ROOT}" && "${INTERPRET_ROOT}" == "${_DEFAULT_INTERPRET_ROOT}" ]]; }; then
     INTERPRET_ROOT="${EXP_ROOT}/interpret"
+    if [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock INTERPRET_ROOT; fi
   fi
-  if [[ "${_CLI_SET_INTERPRET_DATASET_DIR}" == "0" ]] && { [[ "${_CLI_SET_DATASET_DIR}" == "1" || "${_CLI_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_INTERPRET_DATASET_DIR}" && "${INTERPRET_DATASET_DIR}" == "${_DEFAULT_INTERPRET_DATASET_DIR}" ]]; }; then
+  if [[ "${_CLI_SET_INTERPRET_DATASET_DIR}" == "0" && "${_INTERPRET_TRACKS_DATASET_DIR}" == "1" ]]; then
     INTERPRET_DATASET_DIR="${DATASET_DIR}"
+    if [[ "${_CLI_SET_DATASET_DIR}" == "1" || "${_CLI_ROOT_CHANGED}" == "1" ]]; then
+      _record_cli_lock INTERPRET_DATASET_DIR
+    fi
   fi
   if [[ "${_CLI_SET_TRAIN_OUTPUT_ROOT}" == "0" ]] && { [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_TRAIN_OUTPUT_ROOT}" && "${TRAIN_OUTPUT_ROOT}" == "${_DEFAULT_TRAIN_OUTPUT_ROOT}" ]]; }; then
     TRAIN_OUTPUT_ROOT="${EXP_ROOT}/train_eval"
+    if [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock TRAIN_OUTPUT_ROOT; fi
   fi
   if [[ "${_CLI_SET_MODEL_DIR}" == "0" ]] && { [[ "${_CLI_SET_TRAIN_OUTPUT_ROOT}" == "1" || "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_MODEL_DIR}" && "${MODEL_DIR}" == "${_DEFAULT_MODEL_DIR}" ]]; }; then
     MODEL_DIR="${TRAIN_OUTPUT_ROOT}/model"
+    if [[ "${_CLI_SET_TRAIN_OUTPUT_ROOT}" == "1" || "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock MODEL_DIR; fi
   fi
   if [[ "${_CLI_SET_EVAL_DIR}" == "0" ]] && { [[ "${_CLI_SET_TRAIN_OUTPUT_ROOT}" == "1" || "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_EVAL_DIR}" && "${EVAL_DIR}" == "${_DEFAULT_EVAL_DIR}" ]]; }; then
     EVAL_DIR="${TRAIN_OUTPUT_ROOT}/eval"
+    if [[ "${_CLI_SET_TRAIN_OUTPUT_ROOT}" == "1" || "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock EVAL_DIR; fi
   fi
   if [[ "${_CLI_SET_GENERATED_TRAIN_CONFIG}" == "0" ]] && { [[ "${_CLI_SET_TRAIN_OUTPUT_ROOT}" == "1" || "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_GENERATED_TRAIN_CONFIG}" && "${GENERATED_TRAIN_CONFIG}" == "${_DEFAULT_GENERATED_TRAIN_CONFIG}" ]]; }; then
     GENERATED_TRAIN_CONFIG="${TRAIN_OUTPUT_ROOT}/train_config.json"
+    if [[ "${_CLI_SET_TRAIN_OUTPUT_ROOT}" == "1" || "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock GENERATED_TRAIN_CONFIG; fi
   fi
   if [[ "${_CLI_SET_DEEP_SHAP_RUN_NAME}" == "0" ]] && { [[ "${_CLI_SET_DEEP_SHAP_REFERENCE_STRATEGY}" == "1" ]] || [[ -z "${_PRE_DEEP_SHAP_RUN_NAME}" && "${DEEP_SHAP_RUN_NAME}" == "${_DEFAULT_DEEP_SHAP_RUN_NAME}" ]]; }; then
     DEEP_SHAP_RUN_NAME="${DEEP_SHAP_REFERENCE_STRATEGY}"
+    if [[ "${_CLI_SET_DEEP_SHAP_REFERENCE_STRATEGY}" == "1" ]]; then _record_cli_lock DEEP_SHAP_RUN_NAME; fi
   fi
   if [[ "${_CLI_SET_DEEP_SHAP_OUT_ROOT}" == "0" ]] && { [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" || "${_CLI_SET_INTERPRET_ROOT}" == "1" || "${_CLI_SET_DEEP_SHAP_RUN_NAME}" == "1" || "${_CLI_SET_DEEP_SHAP_REFERENCE_STRATEGY}" == "1" ]] || [[ -z "${_PRE_DEEP_SHAP_OUT_ROOT}" && "${DEEP_SHAP_OUT_ROOT}" == "${_DEFAULT_DEEP_SHAP_OUT_ROOT}" ]]; }; then
     DEEP_SHAP_OUT_ROOT="${INTERPRET_ROOT}/deep_shap/${DEEP_SHAP_RUN_NAME}"
+    if [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" || "${_CLI_SET_INTERPRET_ROOT}" == "1" || "${_CLI_SET_DEEP_SHAP_RUN_NAME}" == "1" || "${_CLI_SET_DEEP_SHAP_REFERENCE_STRATEGY}" == "1" ]]; then
+      _record_cli_lock DEEP_SHAP_OUT_ROOT
+    fi
   fi
   _resolve_cv_model_from_config
 }
@@ -502,175 +585,210 @@ parse_workflow_args() {
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EXP_NAME="$1"; shift
         _CLI_SET_EXP_NAME=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock EXP_NAME
         ;;
       --exp-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EXP_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_EXP_ROOT=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock EXP_ROOT
         ;;
       --experiments-dir)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EXPERIMENTS_DIR="$(_workflow_abspath "$1")"; shift
         _CLI_SET_EXPERIMENTS_DIR=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock EXPERIMENTS_DIR
         ;;
       -r|--run-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         RUN_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_RUN_ROOT=1; _CLI_ROOT_CHANGED=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock RUN_ROOT
         ;;
       --run-name)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         RUN_NAME="$1"; shift
         _CLI_SET_RUN_NAME=1; _CLI_ROOT_CHANGED=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock RUN_NAME
         ;;
       -c|--train-config|--base-config)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         BASE_TRAIN_CONFIG="$(_workflow_abspath "$1")"; shift
         _CLI_SET_BASE_TRAIN_CONFIG=1; _CLI_CHANGED=1
+        _record_cli_lock BASE_TRAIN_CONFIG
         ;;
       -m|--model)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         CV_MODEL="$1"; TRAIN_MODEL_OVERRIDE="$1"; shift
         _CLI_SET_CV_MODEL=1; _CLI_CHANGED=1
+        _record_cli_lock CV_MODEL TRAIN_MODEL_OVERRIDE
         ;;
       -d|--dataset|--dataset-dir)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         DATASET_DIR="$(_workflow_abspath "$1")"; shift
         _CLI_SET_DATASET_DIR=1; _CLI_CHANGED=1
+        _record_cli_lock DATASET_DIR
         ;;
       --interpret-dataset|--interpret-dataset-dir)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         INTERPRET_DATASET_DIR="$(_workflow_abspath "$1")"; shift
         _CLI_SET_INTERPRET_DATASET_DIR=1; _CLI_CHANGED=1
+        _record_cli_lock INTERPRET_DATASET_DIR
         ;;
       --cv-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         CV_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_CV_ROOT=1; _CLI_CHANGED=1
+        _record_cli_lock CV_ROOT
         ;;
       --interpret-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         INTERPRET_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_INTERPRET_ROOT=1; _CLI_CHANGED=1
+        _record_cli_lock INTERPRET_ROOT
         ;;
       --train-output-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         TRAIN_OUTPUT_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_TRAIN_OUTPUT_ROOT=1; _CLI_CHANGED=1
+        _record_cli_lock TRAIN_OUTPUT_ROOT
         ;;
       --model-dir)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         MODEL_DIR="$(_workflow_abspath "$1")"; shift
         _CLI_SET_MODEL_DIR=1; _CLI_CHANGED=1
+        _record_cli_lock MODEL_DIR
         ;;
       --eval-dir)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EVAL_DIR="$(_workflow_abspath "$1")"; shift
         _CLI_SET_EVAL_DIR=1; _CLI_CHANGED=1
+        _record_cli_lock EVAL_DIR
         ;;
       --generated-train-config)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         GENERATED_TRAIN_CONFIG="$(_workflow_abspath "$1")"; shift
         _CLI_SET_GENERATED_TRAIN_CONFIG=1; _CLI_CHANGED=1
+        _record_cli_lock GENERATED_TRAIN_CONFIG
         ;;
       --sweep-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         SWEEP_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_SWEEP_ROOT=1; _CLI_CHANGED=1
+        _record_cli_lock SWEEP_ROOT
         ;;
       --sweep-table)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         SWEEP_TABLE="$(_workflow_abspath "$1")"; shift
         _CLI_SET_SWEEP_TABLE=1; _CLI_CHANGED=1
+        _record_cli_lock SWEEP_TABLE
         ;;
       --deep-shap-strategy|--reference-strategy)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         DEEP_SHAP_REFERENCE_STRATEGY="$1"; shift
         _CLI_SET_DEEP_SHAP_REFERENCE_STRATEGY=1; _CLI_CHANGED=1
+        _record_cli_lock DEEP_SHAP_REFERENCE_STRATEGY
         ;;
       --deep-shap-run-name)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         DEEP_SHAP_RUN_NAME="$1"; shift
         _CLI_SET_DEEP_SHAP_RUN_NAME=1; _CLI_CHANGED=1
+        _record_cli_lock DEEP_SHAP_RUN_NAME
         ;;
       --deep-shap-out-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         DEEP_SHAP_OUT_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_DEEP_SHAP_OUT_ROOT=1; _CLI_CHANGED=1
+        _record_cli_lock DEEP_SHAP_OUT_ROOT
         ;;
       --region-custom-run-name)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         REGION_ABLATION_CUSTOM_RUN_NAME="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock REGION_ABLATION_CUSTOM_RUN_NAME
         ;;
       --region-families)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         REGION_ABLATION_FAMILIES="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock REGION_ABLATION_FAMILIES
         ;;
       --motif-region)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         MOTIF_REGION="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock MOTIF_REGION
         ;;
       --n-folds)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         N_FOLDS="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock N_FOLDS
         ;;
       --seed|--cv-seed)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         CV_SEED="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock CV_SEED
         ;;
       --train-seed)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         TRAIN_SEED="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock TRAIN_SEED
         ;;
       --eval-split)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EVAL_SPLIT="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock EVAL_SPLIT
         ;;
       --gtf)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         GTF="$(_workflow_abspath "$1")"; shift
         _CLI_CHANGED=1
+        _record_cli_lock GTF
         ;;
       --fasta|--genome-fasta)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         FASTA="$(_workflow_abspath "$1")"; shift
         _CLI_CHANGED=1
+        _record_cli_lock FASTA
         ;;
       --targets)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         TARGETS="$(_workflow_abspath "$1")"; shift
         _CLI_CHANGED=1
+        _record_cli_lock TARGETS
         ;;
       --target-col)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         TARGET_COL="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock TARGET_COL
         ;;
       --target-id-col)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         TARGET_ID_COL="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock TARGET_ID_COL
         ;;
       --split-col)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         SPLIT_COL="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock SPLIT_COL
         ;;
       --metadata-cols)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         METADATA_COLS="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock METADATA_COLS
         ;;
       --mrna-only)
         SALUKI_MRNA_ONLY="1"
         _CLI_CHANGED=1
+        _record_cli_lock SALUKI_MRNA_ONLY
         ;;
       --config|--run-config)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
@@ -679,7 +797,18 @@ parse_workflow_args() {
           echo "TRANSCRIPTML_RUN_CONFIG does not exist: ${TRANSCRIPTML_RUN_CONFIG}" >&2
           return 1
         fi
-        source "${TRANSCRIPTML_RUN_CONFIG}"
+        local _before_cfg_run_root="${RUN_ROOT}"
+        local _before_cfg_interp_ds="${INTERPRET_DATASET_DIR}"
+        _source_run_config_with_locks "${TRANSCRIPTML_RUN_CONFIG}"
+        if [[ "${RUN_ROOT}" != "${_before_cfg_run_root}" ]]; then
+          _PRE_RUN_ROOT="${RUN_ROOT}"
+          _CLI_ROOT_CHANGED=1
+          _CLI_EXP_OR_ROOT_CHANGED=1
+        fi
+        if [[ "${INTERPRET_DATASET_DIR}" != "${_before_cfg_interp_ds}" ]]; then
+          _PRE_INTERPRET_DATASET_DIR="${INTERPRET_DATASET_DIR}"
+          _INTERPRET_TRACKS_DATASET_DIR=0
+        fi
         _CLI_CHANGED=1
         ;;
       -s|--set)
@@ -697,8 +826,9 @@ parse_workflow_args() {
         fi
         printf -v "${key}" '%s' "${val}"
         printf -v "_CLI_SET_${key}" '%s' "1"
+        _record_cli_lock "${key}"
         case "${key}" in
-          RUN_NAME|RUN_ROOT)
+          RUN_NAME|RUN_ROOT|RUN_PARENT_DIR)
             _CLI_ROOT_CHANGED=1
             _CLI_EXP_OR_ROOT_CHANGED=1
             ;;
@@ -707,6 +837,7 @@ parse_workflow_args() {
             ;;
           CV_MODEL)
             TRAIN_MODEL_OVERRIDE="${val}"
+            _record_cli_lock TRAIN_MODEL_OVERRIDE
             ;;
         esac
         _CLI_CHANGED=1
@@ -793,11 +924,12 @@ run_host_python() {
 
 export_workflow_env() {
   prepare_code_snapshot
+  export TRANSCRIPTML_CLI_LOCKED_VARS="${TRANSCRIPTML_CLI_LOCKED_VARS:-}"
   export RUNTIME_BACKEND APPTAINER_IMAGE TRANSCRIPTML_SRC_TAR CODE_SNAPSHOT_ENABLED REQUIRE_CODE_SNAPSHOT
   export STAGE_SIF_TO_LSCRATCH STAGE_DATASET_TO_LSCRATCH JOB_START_JITTER_MAX
   export CONDA_ENV SHERLOCK_CONDA_ROOT TRANSCRIPTML_REPO TRANSCRIPTML_RUN_CONFIG
   export GTF FASTA TARGETS TARGET_ID_COL TARGET_COL SPLIT_COL METADATA_COLS SALUKI_LENGTH SALUKI_TRUNCATE_FROM SALUKI_MRNA_ONLY
-  export RUN_NAME RUN_ROOT DATASET_DIR EXP_NAME EXPERIMENTS_DIR EXP_ROOT
+  export RUN_NAME RUN_PARENT_DIR RUN_ROOT DATASET_DIR EXP_NAME EXPERIMENTS_DIR EXP_ROOT
   export CV_ROOT SWEEP_ROOT SWEEP_TABLE INTERPRET_ROOT INTERPRET_DATASET_DIR
   export TRAIN_OUTPUT_ROOT MODEL_DIR EVAL_DIR GENERATED_TRAIN_CONFIG
   export N_FOLDS CV_SEED CV_VAL_OFFSET CV_MODEL BASE_TRAIN_CONFIG TRAIN_MODEL_OVERRIDE
@@ -810,7 +942,7 @@ export_workflow_env() {
   export DEEP_SHAP_REFERENCE_PREDICTIONS_FORMAT DEEP_SHAP_SEQUENCE_SHARDS DEEP_SHAP_MAX_CONCURRENT
   export DEEP_SHAP_CDS_CHANNEL DEEP_SHAP_INCLUDE_STOP_CODONS DEEP_SHAP_RECODE_INITIATION_CODON DEEP_SHAP_RECODE_TERMINAL_STOP
   export REGION_JUNCTION_DENSITIES REGION_JUNCTION_DENSITY_QUANTILES REGION_ABLATION_FAMILIES
-  export REGION_ABLATION_CUSTOM_RUN_NAME REGION_ABLATION_N REGION_JUNCTION_COUNTS REGION_JUNCTION_MIN_SPACING REGION_ABLATION_SEED
+  export REGION_ABLATION_CUSTOM_RUN_NAME REGION_ABLATION_N REGION_JUNCTION_COUNTS REGION_JUNCTION_MIN_SPACING REGION_ABLATION_SEED REGION_ABLATION_BACKEND
   export MOTIF_REGION N_SCRAMBLES MOTIF_STRATEGY MOTIF_SEED MAX_EPISTASIS_PAIRS
 }
 
@@ -836,6 +968,7 @@ prepare_train_submission() {
     cp "${BASE_TRAIN_CONFIG}" "${snapshot_cfg}"
   fi
   BASE_TRAIN_CONFIG="${snapshot_cfg}"
+  _record_cli_lock BASE_TRAIN_CONFIG
   export_workflow_env
 }
 

@@ -14,4 +14,5 @@ parse_workflow_args "$@"
 require_no_positional_args
 export_workflow_env
 
+mkdir -p slurm_output
 sbatch "${SCRIPT_DIR}/run_legnet_ism.sh"

@@ -7,19 +7,30 @@
       "seq_depth": 6,
       "filters": 64,
       "kernel_size": 5,
-      "num_layers": 6,
-      "dropout": 0.3,
+      "num_layers": 5,
+      "pooling": "max",
+      "dropout": 0.15,
       "augment_shift": 3,
-      "head_layernorm": false
+      "head_layernorm": true,
+      "use_optimal_head": true,
+      "use_optimal_backbone": false,
+      "spatial_dropout": false
     }
   },
   "batch_size": 64,
   "epochs": 250,
   "learning_rate": 0.0001,
+  "lr_scheduler": {
+    "name": "cosine",
+    "min_lr": 1e-05
+  },
   "weight_decay": 0.0,
   "gradient_clip_norm": 0.5,
   "patience": 10,
-  "monitor": ["val_loss", "val_pearson"],
+  "monitor": [
+    "val_loss",
+    "val_pearson"
+  ],
   "device": "auto",
   "num_workers": 0,
   "mmap_mode": "r",

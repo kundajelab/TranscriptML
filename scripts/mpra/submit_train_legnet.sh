@@ -14,4 +14,5 @@ parse_workflow_args "$@"
 require_no_positional_args
 prepare_train_submission "${TRAIN_OUTPUT_ROOT}"
 
+mkdir -p slurm_output
 sbatch "${SCRIPT_DIR}/train_legnet.sh"

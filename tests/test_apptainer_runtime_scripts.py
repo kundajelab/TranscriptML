@@ -208,6 +208,7 @@ def test_unified_codon_ism_shard_submit_and_worker(tmp_path: Path):
     env.update(N_FOLDS="4", CODON_ISM_SHARDS_PER_FOLD="5", CODON_ISM_MAX_CONCURRENT="12")
     sub = subprocess.run(
         ["bash", str(work / "submit_all_codon_ism_shard_by_fold.sh")],
+        cwd=tmp_path,
         env=env,
         text=True,
         capture_output=True,

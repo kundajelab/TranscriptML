@@ -3,8 +3,8 @@
 #SBATCH --job-name=tml_cv_fold
 #SBATCH --cpus-per-task=4
 #SBATCH --gpus=1
-#SBATCH --mem=32G
-#SBATCH --time=24:00:00
+#SBATCH --mem=24G
+#SBATCH --time=02:00:00
 #SBATCH -C GPU_MEM:48GB
 #SBATCH --output=slurm_output/%x_%A_%a.out
 #SBATCH --error=slurm_output/%x_%A_%a.err

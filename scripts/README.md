@@ -4,8 +4,10 @@ These scripts are intentionally Sherlock-specific and deliberately small. For a 
 
 ## Files
 
-- `sherlock_config.sh`: per-run shell config after you copy `scripts/`; set paths, conda environment, fold count, motifs, and runtime knobs in the copied file.
-- `example_train_config.json`: per-run training config after you copy `scripts/`; edit model and training hyperparameters in the copied file. The training scripts replace `dataset` and `output_dir` in generated configs.
+- `sherlock_config.sh`: per-run shell config after you copy `scripts/`; set paths, runtime backend, fold count, motifs, and runtime knobs in the copied file.
+- `example_train_config.json`: default `saluki_exact` (`saluki_v2`) base training config with `"monitor": ["val_loss", "val_pearson"]`. The training scripts replace `dataset` and `output_dir` in generated configs.
+- `example_convolution_universe_train_config.json`: `convolution_universe` (`ribonn_style_v1`) base training config with `"monitor": ["val_loss", "val_pearson"]`.
+- `example_saluki_v3_train_config.json`: `saluki_denovo_motif` (`saluki_v3`) base training config with `"monitor": ["val_loss", "val_pearson"]`.
 - `build_saluki_gtf.sh`: builds a Saluki-style dataset bundle with `transcriptml build-saluki-gtf`.
 - `mpra_endogenous_fusion.py`: builds one Saluki-6 bundle containing GTF-derived endogenous transcripts and MPRA inserts embedded in a labeled reporter construct.
 - `train_eval_split.sh` and `submit_train_eval_split.sh`: train and evaluate one predefined train/validation/test split from the dataset bundle.
@@ -15,10 +17,11 @@ These scripts are intentionally Sherlock-specific and deliberately small. For a 
 - `ism_by_fold.sh` and `submit_ism_by_fold.sh`: single-nucleotide ISM, one job per trained fold.
 - `run_deep_shap.sh` and `submit_deep_shap.sh`: reference-aware DeepLIFT/SHAP, optionally sharded within each trained fold.
 - `codon_ism_by_fold.sh` and `submit_codon_ism_by_fold.sh`: synonymous codon ISM, one job per trained fold.
-- `all_codon_ism_shard_by_fold.sh` and `submit_all_codon_ism_shard_by_fold.sh`: all-codon ISM, one 10-task job array per fold by default.
-- `region_ablation_by_fold.sh` and `submit_region_ablation_by_fold.sh`: Saluki region and exon-junction density ablations, one job per fold.
-- `motif_ablation_by_fold.sh` and `motif_ablation_all_folds.sh`: motif ablations across the configured motif list.
-- `motif_epistasis_by_fold.sh` and `motif_epistasis_all_folds.sh`: motif epistasis across the configured motif-pair list.
+- `all_codon_ism_shard_by_fold.sh` and `submit_all_codon_ism_shard_by_fold.sh`: all-codon ISM across a unified `N_FOLDS * CODON_ISM_SHARDS_PER_FOLD` SLURM job array (`akundaje` partition).
+- `region_ablation_by_fold.sh` and `submit_region_ablation_by_fold.sh`: all-family Saluki region and exon-junction density ablations, one job per fold.
+- `region_ablation_custom_by_fold.sh` and `submit_region_ablation_custom_by_fold.sh`: custom subset of Saluki region ablations (e.g., `3utr_shuffle`), one job per fold.
+- `motif_ablation_by_fold.sh`, `submit_motif_ablation_by_fold.sh`, `motif_ablation_all_folds.sh`, and `submit_motif_ablation_all_folds.sh`: 3-prime UTR (or configured region) motif ablations, either one job per fold or all folds in a single job.
+- `motif_epistasis_by_fold.sh`, `submit_motif_epistasis_by_fold.sh`, `motif_epistasis_all_folds.sh`, and `submit_motif_epistasis_all_folds.sh`: motif epistasis across the configured motif-pair list.
 - `mpra/`: MPRA 3-prime UTR insert workflows for building 4-channel LegNet input, training LegNet, and running single-nucleotide ISM. See `mpra/README.md`.
 - `rbpnet/`: **experimental** eCLIP preprocessing, scan/selection/bundle construction, immutable balanced chromosome CV planning, RBPNet training, and structured scientific evaluation per chromosome fold. See `rbpnet/README.md`.
 
@@ -53,26 +56,30 @@ these values:
 ```bash
 # /scratch/users/isvock/transcriptml_runs/human_kdeg_saluki_exact/scripts/sherlock_config.sh
 
-# 1. TranscriptML checkout and conda environment.
+# 1. TranscriptML checkout and Apptainer runtime.
 # Set TRANSCRIPTML_REPO because these copied scripts live outside the repo.
-TRANSCRIPTML_REPO="/home/users/isvock/TranscriptML"
-CONDA_ENV="transcript-ml"
-SHERLOCK_CONDA_ROOT="${GROUP_HOME:-${HOME}}/miniconda"
+RUNTIME_BACKEND="apptainer"
+APPTAINER_IMAGE="${OAK}/isvock/containers/transcriptml-deps_v1.sif"
+TRANSCRIPTML_REPO="${OAK}/isvock/software/TranscriptML"
 
 # 2. Input files and column names for build_saluki_gtf.sh.
-GTF="/oak/stanford/groups/akundaje/refs/gencode.v44.annotation.gtf"
-FASTA="/oak/stanford/groups/akundaje/refs/GRCh38.primary_assembly.genome.fa"
+GTF="${OAK}/isvock/genomes/Hsap/MANE_SELECT.GRCh38.v1.4.refseq.gtf"
+FASTA="${OAK}/isvock/genomes/Hsap/hg38.fa"
 TARGETS="/scratch/users/isvock/rna_decay/targets.csv"
 TARGET_ID_COL="transcript_id"
-TARGET_COL="log_kdeg"
+TARGET_COL="log_kdeg_w"
 SPLIT_COL=""
 SALUKI_TRUNCATE_FROM="5prime"
 SALUKI_MRNA_ONLY="0"
 
 # 3. Output directories for this run.
-RUN_NAME="human_kdeg_saluki_exact"
-RUN_ROOT="/scratch/users/isvock/TranscriptML/${RUN_NAME}"
+RUN_NAME="Calu3_Finkel"
+RUN_PARENT_DIR="/scratch/users/isvock/RNAStability/RDC_Cells/v3"
+RUN_ROOT="${RUN_PARENT_DIR}/${RUN_NAME}"
 DATASET_DIR="${RUN_ROOT}/data/saluki"
+# Point INTERPRET_DATASET_DIR to a shared full-transcriptome bundle (e.g. All_seqs),
+# or leave as ${DATASET_DIR} to interpret on the training bundle.
+INTERPRET_DATASET_DIR="${RUN_PARENT_DIR}/All_seqs"
 EXP_NAME=""
 EXPERIMENTS_DIR="${RUN_ROOT}/experiments"
 # When EXP_NAME is set (via sherlock_config.sh or --exp NAME), EXP_ROOT is
@@ -99,21 +106,21 @@ What each group means:
 | `GTF`, `FASTA`, `TARGETS` | Set these to your annotation GTF, genome FASTA, and target table. |
 | `TARGET_ID_COL`, `TARGET_COL`, `SPLIT_COL`, `METADATA_COLS` | Match these to columns in `TARGETS`. Leave `SPLIT_COL=""` if your target table does not already define train/val/test splits. |
 | `SALUKI_LENGTH`, `SALUKI_TRUNCATE_FROM`, `SALUKI_MRNA_ONLY` | Set the encoded width, which end is removed from overlength transcripts (`5prime` for legacy behavior or `3prime` to retain the 5-prime end; short transcripts are always padded on the right), and whether `build_saluki_gtf.sh` passes `--mrna-only` (`0/1`, `false/true`, or `no/yes`). |
-| `RUN_NAME`, `RUN_ROOT` | Pick a dataset/project run name and scratch/OAK location where outputs should be written. |
+| `RUN_NAME`, `RUN_PARENT_DIR`, `RUN_ROOT` | Pick a dataset/project run name and scratch/OAK parent directory (`RUN_ROOT` defaults to `${RUN_PARENT_DIR}/${RUN_NAME}`). Either `RUN_PARENT_DIR` or `RUN_ROOT` can be edited directly without being overwritten by `--exp`. |
 | `EXP_NAME`, `EXPERIMENTS_DIR`, `EXP_ROOT` | Optional experiment namespace for training and interpreting multiple models on the same dataset in parallel. When `EXP_NAME` is set (or `--exp NAME` is passed on the CLI), `EXP_ROOT` becomes `${RUN_ROOT}/experiments/${EXP_NAME}`. When `EXP_NAME` is empty, `EXP_ROOT` defaults to `${RUN_ROOT}` (the legacy single-model layout). |
-| `DATASET_DIR`, `TRAIN_OUTPUT_ROOT`, `CV_ROOT`, `INTERPRET_ROOT` | `DATASET_DIR` defaults to `${RUN_ROOT}/data/saluki` (shared across experiments). `TRAIN_OUTPUT_ROOT`, `CV_ROOT`, `SWEEP_ROOT`, and `INTERPRET_ROOT` default to subdirectories under `${EXP_ROOT}`. |
-| `SWEEP_TABLE`, `SWEEP_ROOT`, `SWEEP_MAX_CONCURRENT`, `SWEEP_SKIP_COMPLETED` | Hyperparameter sweep controls. By default the sweep table is `scripts/saluki_hparams.tsv`, outputs go under `${RUN_ROOT}/hparam_sweep`, and completed folds are skipped on rerun. |
+| `DATASET_DIR`, `INTERPRET_DATASET_DIR`, `TRAIN_OUTPUT_ROOT`, `CV_ROOT`, `INTERPRET_ROOT` | `DATASET_DIR` defaults to `${RUN_ROOT}/data/saluki` (shared across experiments). `INTERPRET_DATASET_DIR` defaults to `${DATASET_DIR}` and tracks `--dataset` unless pointed to a shared interpretation bundle (e.g., `All_seqs`), which is preserved across `--exp` runs. `TRAIN_OUTPUT_ROOT`, `CV_ROOT`, `SWEEP_ROOT`, and `INTERPRET_ROOT` default to subdirectories under `${EXP_ROOT}`. |
+| `SWEEP_TABLE`, `SWEEP_ROOT`, `SWEEP_MAX_CONCURRENT`, `SWEEP_SKIP_COMPLETED` | Hyperparameter sweep controls. By default the sweep table is `scripts/saluki_hparams.tsv`, outputs go under `${EXP_ROOT}/hparam_sweep`, and completed folds are skipped on rerun. |
 | `N_FOLDS`, `CV_SEED`, `CV_VAL_OFFSET`, `CV_MODEL`, `EVAL_SPLIT` | Change these if you do not want the default 10-fold CV behavior or model name. |
 | `MODEL_DIR`, `EVAL_DIR`, `GENERATED_TRAIN_CONFIG`, `TRAIN_SEED`, `REQUIRE_SPLIT_FILE` | Optional controls for `train_eval_split.sh`. By default it writes under `${TRAIN_OUTPUT_ROOT}` and requires `${DATASET_DIR}/splits.json`. |
-| `PRED_BATCH_SIZE`, `MUTATION_BATCH_SIZE`, `DEVICE` | Runtime controls for GPU/CPU and prediction/ISM batch sizes. |
+| `PRED_BATCH_SIZE`, `MUTATION_BATCH_SIZE`, `DEVICE` | Runtime controls for GPU/CPU and prediction/perturbation batch sizes (defaults: `PRED_BATCH_SIZE=128`, `MUTATION_BATCH_SIZE=128`, `DEVICE=cuda`). |
 | `DEEP_SHAP_REFERENCE_STRATEGY`, `DEEP_SHAP_N_REFERENCES`, `DEEP_SHAP_SEED`, `DEEP_SHAP_TARGET` | DeepSHAP reference distribution, sampling, reproducibility, and model-output target. |
 | `DEEP_SHAP_CONFIDENCE_THRESHOLD`, `DEEP_SHAP_MINIMUM_EFFECT_SIZE`, `DEEP_SHAP_ZERO_ATOL` | Directional-consistency classification and near-zero/effect-size controls. |
 | `DEEP_SHAP_IG_POINTS`, `DEEP_SHAP_MAX_IG_POINTS`, `DEEP_SHAP_CONVERGENCE_ATOL`, `DEEP_SHAP_CONVERGENCE_RTOL` | Local integrated-gradients quadrature and summation-to-delta convergence controls. |
 | `DEEP_SHAP_RUN_NAME`, `DEEP_SHAP_OUT_ROOT`, `DEEP_SHAP_CHECKPOINT_NAME` | DeepSHAP output label/root and fold checkpoint filename. Use a distinct run name for each configuration. |
-| `DEEP_SHAP_SEQUENCE_SHARDS`, `DEEP_SHAP_MAX_CONCURRENT`, `DEEP_SHAP_ATTRIBUTION_BATCH_SIZE` | Number of sequence shards per fold, optional SLURM array concurrency cap, and attribution pair batch size. |
+| `DEEP_SHAP_SEQUENCE_SHARDS`, `DEEP_SHAP_MAX_CONCURRENT`, `DEEP_SHAP_ATTRIBUTION_BATCH_SIZE` | Number of sequence shards per fold, optional SLURM array concurrency cap, and attribution pair batch size (defaults to `20`). |
 | `DEEP_SHAP_REFERENCE_PREDICTIONS_FORMAT`, `DEEP_SHAP_CDS_CHANNEL` | Optional per-reference table (`none`, `csv`, or `parquet`) and CDS-channel override. |
 | `DEEP_SHAP_INCLUDE_STOP_CODONS`, `DEEP_SHAP_RECODE_INITIATION_CODON`, `DEEP_SHAP_RECODE_TERMINAL_STOP` | Saluki codon-reference opt-ins; each accepts `0/1`, `false/true`, or `no/yes`. |
-| `REGION_ABLATION_N`, `REGION_JUNCTION_COUNTS`, `REGION_JUNCTION_MIN_SPACING`, `REGION_ABLATION_SEED` | Universal region-ablation replicate count, fixed-count junction grid, soft spacing target, and deterministic seed. |
+| `REGION_ABLATION_N`, `REGION_JUNCTION_COUNTS`, `REGION_JUNCTION_MIN_SPACING`, `REGION_ABLATION_SEED`, `REGION_ABLATION_BACKEND` | Universal region-ablation replicate count, fixed-count junction grid, soft spacing target, deterministic seed, and backend (`transcriptml` by default, or `tangermeme`). |
 | `REGION_ABLATION_N_FOR` | Optional Bash array of `FAMILY=COUNT` overrides; a zero count disables that family. |
 | `REGION_ABLATION_DISABLED` | Custom workflow only: optional Bash array of family names to disable. |
 | `REGION_ABLATION_FAMILIES`, `REGION_ABLATION_CUSTOM_RUN_NAME` | Custom workflow subset (default `3utr_shuffle,junction_density`) and output run name (default `custom`). |
@@ -123,8 +130,8 @@ What each group means:
 
 You normally do not need to edit:
 
-- `_TRANSCRIPTML_SCRIPT_DIR`, `SCRIPT_CONFIG_DIR`, or `_TRANSCRIPTML_REPO_CANDIDATE`: internal path discovery for the copied scripts.
-- `TRANSCRIPTML_RUN_CONFIG`: optional advanced override file. Leave it unset for ordinary runs.
+- `_TRANSCRIPTML_SCRIPT_DIR`, `SCRIPT_CONFIG_DIR`, `_TRANSCRIPTML_REPO_CANDIDATE`, or `TRANSCRIPTML_CLI_LOCKED_VARS`: internal path discovery and CLI-override locking for the copied scripts.
+- `TRANSCRIPTML_RUN_CONFIG`: optional advanced override file. Prefer editing the copied `scripts/sherlock_config.sh` directly. When `TRANSCRIPTML_RUN_CONFIG` (or `--config FILE`) is used, CLI overrides (`--exp`, `--model`, `--train-config`, `--set`, and snapshotted `BASE_TRAIN_CONFIG`) are automatically locked across compute-node re-sourcing while Bash arrays (`MOTIF_ABLATION_SPECS`, `REGION_ABLATION_N_FOR`, `REGION_ABLATION_DISABLED`) still load on the worker node.
 - `parse_motif_ablation_spec`, `parse_motif_epistasis_spec`, or `setup_transcriptml_env`: helper functions used by the job scripts.
 
 Then edit the copied `scripts/example_train_config.json` for model and training hyperparameters. For example, a smaller fast pass could use:
@@ -234,6 +241,7 @@ After changing `METADATA_COLS` or any target-table columns, rerun the dataset
 build job before submitting training jobs:
 
 ```bash
+mkdir -p slurm_output
 sbatch scripts/build_saluki_gtf.sh
 bash scripts/submit_train_eval_split.sh
 # or
@@ -242,10 +250,11 @@ bash scripts/submit_train_eval_cv.sh
 
 ## Build The Dataset
 
-Submit the data processing job:
+Submit the data processing job (create `slurm_output/` first when calling `sbatch` directly; all `submit_*.sh` wrappers create `slurm_output/` automatically):
 
 ```bash
 cd /scratch/users/isvock/transcriptml_runs/human_kdeg_saluki_exact
+mkdir -p slurm_output
 sbatch scripts/build_saluki_gtf.sh
 ```
 
@@ -357,18 +366,18 @@ When `--exp` is omitted (and `EXP_NAME` is empty), `EXP_ROOT` defaults to `${RUN
 
 ```bash
 # 1. Build the dataset once using sherlock_config.sh defaults
+mkdir -p slurm_output
 sbatch scripts/build_saluki_gtf.sh
 
 # 2. Submit multiple model trainings in parallel (each snapshots its train config at submit time)
-bash scripts/submit_train_eval_cv.sh --exp saluki_mse      --train-config configs/saluki_mse.json
-bash scripts/submit_train_eval_cv.sh --exp saluki_weighted --train-config configs/saluki_weighted.json
-bash scripts/submit_train_eval_cv.sh --exp saluki_cnn      --train-config configs/saluki_cnn.json
+bash scripts/submit_train_eval_cv.sh --exp saluki_v2       --model saluki_exact         --train-config scripts/example_train_config.json
+bash scripts/submit_train_eval_cv.sh --exp ribonn_style_v1 --model convolution_universe --train-config scripts/example_convolution_universe_train_config.json
+bash scripts/submit_train_eval_cv.sh --exp saluki_v3       --model saluki_denovo_motif  --train-config scripts/example_saluki_v3_train_config.json
 
 # 3. Submit interpretation workflows for any trained experiment via --exp
-bash scripts/submit_ism_by_fold.sh             --exp saluki_cnn
-bash scripts/submit_region_ablation_by_fold.sh --exp saluki_cnn
-bash scripts/submit_motif_ablation_by_fold.sh  --exp saluki_cnn
-bash scripts/submit_deep_shap.sh               --exp saluki_cnn --deep-shap-strategy full-dinuc
+bash scripts/submit_motif_ablation_all_folds.sh      --exp saluki_v3
+bash scripts/submit_deep_shap.sh                     --exp saluki_v3 --deep-shap-strategy 3utr-mono
+bash scripts/submit_region_ablation_custom_by_fold.sh --exp saluki_v3 --region-families 3utr_shuffle --region-custom-run-name 3utr_shuffle
 ```
 
 ### Supported CLI Flags
@@ -553,14 +562,12 @@ Outputs go to `${INTERPRET_ROOT}/codon_ism/fold*/`.
 bash scripts/submit_all_codon_ism_shard_by_fold.sh
 ```
 
-This submits one SLURM job array per fold. Each fold array has
-`${CODON_ISM_SHARDS_PER_FOLD:-10}` tasks, and task `i` runs all-codon ISM on a
-contiguous transcript shard using:
+This submits one unified SLURM job array of `N_FOLDS * ${CODON_ISM_SHARDS_PER_FOLD:-10}` tasks (capped at `${CODON_ISM_MAX_CONCURRENT:-20}` concurrent tasks when set). Each task maps `SLURM_ARRAY_TASK_ID` deterministically to `(FOLD, SHARD_INDEX)` and runs all-codon ISM on a contiguous transcript shard using:
 
 ```bash
 --mutation-policy all
 --table-format npz
---sequence-shard-index "${SLURM_ARRAY_TASK_ID}"
+--sequence-shard-index "${SHARD_INDEX}"
 --sequence-shards "${CODON_ISM_SHARDS_PER_FOLD:-10}"
 ```
 
@@ -568,7 +575,7 @@ Outputs go to `${INTERPRET_ROOT}/all_codon_ism/fold*/shard*/`.
 
 ## Run Motif Ablations
 
-The default motif list in `sherlock_config.sh` includes PRE (`UGUA[A|U|C]AUA`), ARE-nonamer, GGACU, a let-7 7mer-m8 target site, and a miR-16 7mer-m8 target site. Sherlock motif jobs default to `MOTIF_REGION="3utr"`, so only motif instances fully inside the 3-prime UTR are analyzed. Set `MOTIF_REGION=""`, `5utr`, or `cds` in the copied `sherlock_config.sh` to change this.
+The default motif list in `sherlock_config.sh` includes 14 3-prime UTR regulatory and control motifs: PRE (`UGUA[A|U|C]AUA`), `ARE_heptamer` (`UAUUUAU`), eight miRNA 7mer-m8 seed targets (`let-7`, `miR-16`, `miR-19`, `miR-17`, `miR-29`, `miR-130`, `miR-92a`, `miR-181a`), `GRE` (`UGUUUGUUUGU`), `PCBP_Crich` (`CCCUCCC`), and two random sequence controls (`random_ctl1`, `random_ctl2`). Sherlock motif jobs default to `MOTIF_REGION="3utr"`, so only motif instances fully inside the 3-prime UTR are analyzed. Set `MOTIF_REGION=""`, `5utr`, or `cds` in the copied `sherlock_config.sh` to change this.
 
 To run one SLURM job per fold:
 
@@ -576,10 +583,10 @@ To run one SLURM job per fold:
 bash scripts/submit_motif_ablation_by_fold.sh
 ```
 
-To run all folds in one job:
+To run all folds sequentially in one job:
 
 ```bash
-sbatch scripts/motif_ablation_all_folds.sh
+bash scripts/submit_motif_ablation_all_folds.sh
 ```
 
 Outputs go to `${INTERPRET_ROOT}/motif_ablation/<motif_label>/fold*/`.
@@ -600,7 +607,7 @@ writes one figure per fold.
 
 ## Run Motif Epistasis
 
-The default motif-pair list includes same-motif pairs and PRE/ARE/GGACU cross-pairs, plus let-7/miR-16. Like motif ablations, Sherlock epistasis jobs use `MOTIF_REGION="3utr"` by default.
+The default motif-pair list includes same-motif pairs (`PRE_PRE`, `ARE_ARE`) and `PRE_ARE`. Like motif ablations, Sherlock epistasis jobs use `MOTIF_REGION="3utr"` by default.
 
 To run one SLURM job per fold:
 
@@ -608,10 +615,10 @@ To run one SLURM job per fold:
 bash scripts/submit_motif_epistasis_by_fold.sh
 ```
 
-To run all folds in one job:
+To run all folds sequentially in one job:
 
 ```bash
-sbatch scripts/motif_epistasis_all_folds.sh
+bash scripts/submit_motif_epistasis_all_folds.sh
 ```
 
 Outputs go to `${INTERPRET_ROOT}/motif_epistasis/<pair_label>/fold*/`.

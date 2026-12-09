@@ -40,4 +40,5 @@ if [[ -n "${DEEP_SHAP_MAX_CONCURRENT}" ]]; then
   ARRAY_SPEC="${ARRAY_SPEC}%${DEEP_SHAP_MAX_CONCURRENT}"
 fi
 
+mkdir -p slurm_output
 sbatch --array="${ARRAY_SPEC}" "${SCRIPT_DIR}/run_deep_shap.sh"

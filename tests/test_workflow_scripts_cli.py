@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ def _clean_env() -> dict[str, str]:
     )
     drop_keys = {
         "RUN_NAME",
+        "RUN_PARENT_DIR",
         "RUN_ROOT",
         "DATASET_DIR",
         "BUNDLE_DIR",
@@ -109,6 +111,7 @@ def test_saluki_legacy_and_multi_experiment_cli(tmp_path: Path):
     # 1. Legacy single-model workflow (no --exp)
     legacy = subprocess.run(
         ["bash", str(work / "submit_train_eval_cv.sh")],
+        cwd=tmp_path,
         env=env,
         text=True,
         capture_output=True,
@@ -230,3 +233,197 @@ def test_mpra_and_rbpnet_experiment_scoping(tmp_path: Path):
     assert rbp_args[rbp_args.index("--checkpoint") + 1] == str(rbp_ckpt)
     assert rbp_args[rbp_args.index("--dataset") + 1] == f"{rbp_root}/data/rbpnet"
     assert rbp_args[rbp_args.index("--out-dir") + 1] == f"{rbp_root}/experiments/profile_only/cv/evaluation/fold0/val"
+
+
+def test_run_config_preserves_cli_overrides_across_compute_node_resourcing(tmp_path: Path):
+    work = tmp_path / "scripts"
+    work.mkdir()
+    for name in (
+        "submit_train_eval_cv.sh",
+        "train_eval_cv_fold.sh",
+        "submit_motif_ablation_all_folds.sh",
+        "motif_ablation_all_folds.sh",
+        "example_train_config.json",
+        "example_saluki_v3_train_config.json",
+    ):
+        shutil.copyfile(SCRIPTS / name, work / name)
+
+    run_root = tmp_path / "dataset_run"
+    (run_root / "data" / "saluki").mkdir(parents=True)
+    (run_root / "data" / "saluki" / "X.npy").touch()
+    shared_interp = tmp_path / "All_seqs"
+    shared_interp.mkdir()
+    (shared_interp / "X.npy").touch()
+
+    run_cfg = tmp_path / "override_run_config.sh"
+    run_cfg.write_text(
+        f"RUN_ROOT={shlex.quote(str(run_root))}\n"
+        f"INTERPRET_DATASET_DIR={shlex.quote(str(shared_interp))}\n"
+        'EXP_NAME="default_from_run_config"\n'
+        'CV_MODEL="saluki_exact"\n'
+        f"BASE_TRAIN_CONFIG={shlex.quote(str(work / 'example_train_config.json'))}\n"
+        'N_FOLDS="10"\n'
+        'MOTIF_ABLATION_SPECS=("custom_motif|AUGCAUG")\n',
+        encoding="utf-8",
+    )
+
+    (work / "sherlock_config.sh").write_text(
+        f"source {shlex.quote(str(SCRIPTS / 'sherlock_config.sh'))}\n"
+        "setup_transcriptml_env() { _resolve_cv_model_from_config; }\n"
+        'transcriptml() { printf "%s\\n" "$@"; }\n'
+        'sbatch() {\n'
+        '  python3 -c "import json, os; keys = [\n'
+        "    'TRANSCRIPTML_RUN_CONFIG', 'TRANSCRIPTML_CLI_LOCKED_VARS', 'RUN_ROOT',\n"
+        "    'EXP_NAME', 'EXP_ROOT', 'CV_ROOT', 'INTERPRET_ROOT', 'INTERPRET_DATASET_DIR',\n"
+        "    'CV_MODEL', 'BASE_TRAIN_CONFIG', 'N_FOLDS'\n"
+        '  ]; print(\'EXPORTED_JSON:\' + json.dumps({k: os.environ.get(k, \'\') for k in keys}))"\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    # Pass CLI overrides BEFORE --config to verify order-independence as well as compute-node re-sourcing
+    sub = subprocess.run(
+        [
+            "bash",
+            str(work / "submit_train_eval_cv.sh"),
+            "--exp",
+            "saluki_v3",
+            "--train-config",
+            str(work / "example_saluki_v3_train_config.json"),
+            "--n-folds",
+            "2",
+            "--config",
+            str(run_cfg),
+        ],
+        cwd=tmp_path,
+        env=_clean_env(),
+        text=True,
+        capture_output=True,
+    )
+    assert sub.returncode == 0, sub.stderr
+    exported_line = next(line for line in sub.stdout.splitlines() if line.startswith("EXPORTED_JSON:"))
+    exported = json.loads(exported_line.split("EXPORTED_JSON:", 1)[1])
+
+    expected_exp_root = run_root / "experiments" / "saluki_v3"
+    expected_snapshot = expected_exp_root / "config_snapshot" / "base_train_config.json"
+    assert exported["EXP_NAME"] == "saluki_v3"
+    assert exported["CV_MODEL"] == "saluki_denovo_motif"
+    assert exported["N_FOLDS"] == "2"
+    assert exported["BASE_TRAIN_CONFIG"] == str(expected_snapshot)
+    assert expected_snapshot.is_file()
+
+    # Simulate compute-node execution where SLURM exports env (including TRANSCRIPTML_RUN_CONFIG)
+    # and re-sources sherlock_config.sh with NO CLI flags.
+    for fold in range(2):
+        ckpt = expected_exp_root / "cv10" / f"fold{fold}" / "model" / "best.pt"
+        ckpt.parent.mkdir(parents=True)
+        ckpt.touch()
+
+    worker_env = {**_clean_env(), **exported}
+    motif_worker = subprocess.run(
+        ["bash", str(work / "motif_ablation_all_folds.sh")],
+        cwd=tmp_path,
+        env=worker_env,
+        text=True,
+        capture_output=True,
+    )
+    assert motif_worker.returncode == 0, motif_worker.stderr
+    margs = motif_worker.stdout.splitlines()
+    # Both folds ran (N_FOLDS=2 preserved, not clobbered back to 10)
+    assert margs.count("motif-ablation") == 2
+    assert f"{expected_exp_root}/cv10/fold0/model/best.pt" in margs
+    assert f"{expected_exp_root}/cv10/fold1/model/best.pt" in margs
+    # Bash array MOTIF_ABLATION_SPECS from TRANSCRIPTML_RUN_CONFIG still loaded on compute node!
+    assert "AUGCAUG" in margs
+    assert f"{expected_exp_root}/interpret/motif_ablation/custom_motif/fold0" in margs
+    assert str(shared_interp) in margs
+
+
+def test_edited_run_root_and_shared_interpret_dataset_preserved_under_exp(tmp_path: Path):
+    work = tmp_path / "scripts"
+    work.mkdir()
+    for name in ("submit_motif_ablation_all_folds.sh", "motif_ablation_all_folds.sh"):
+        shutil.copyfile(SCRIPTS / name, work / name)
+
+    v3_parent = tmp_path / "v3"
+    custom_run_root = v3_parent / "Calu3_Finkel"
+    (custom_run_root / "data" / "saluki").mkdir(parents=True)
+    shared_all_seqs = v3_parent / "All_seqs"
+    shared_all_seqs.mkdir(parents=True)
+    (shared_all_seqs / "X.npy").touch()
+
+    for fold in range(2):
+        ckpt = custom_run_root / "experiments" / "saluki_v3" / "cv10" / f"fold{fold}" / "model" / "best.pt"
+        ckpt.parent.mkdir(parents=True)
+        ckpt.touch()
+
+    # Edit RUN_NAME, RUN_ROOT (without touching RUN_PARENT_DIR), and INTERPRET_DATASET_DIR
+    # directly inside the copied sherlock_config.sh, matching the documented workflow.
+    real_cfg = (SCRIPTS / "sherlock_config.sh").read_text(encoding="utf-8")
+    edited_cfg = (
+        real_cfg.replace(
+            'RUN_NAME="${RUN_NAME:-RDC_TTDB_All_SalukiExact}"',
+            'RUN_NAME="${RUN_NAME:-Calu3_Finkel}"',
+            1,
+        )
+        .replace(
+            'RUN_ROOT="${RUN_ROOT:-${RUN_PARENT_DIR}/${RUN_NAME}}"',
+            f'RUN_ROOT="${{RUN_ROOT:-{v3_parent}/${{RUN_NAME}}}}"',
+            1,
+        )
+        .replace(
+            'INTERPRET_DATASET_DIR="${INTERPRET_DATASET_DIR:-${DATASET_DIR}}"',
+            f'INTERPRET_DATASET_DIR="${{INTERPRET_DATASET_DIR:-{shared_all_seqs}}}"',
+            1,
+        )
+        .replace(
+            'N_FOLDS="${N_FOLDS:-10}"',
+            'N_FOLDS="${N_FOLDS:-2}"',
+            1,
+        )
+    )
+    edited_cfg += (
+        "\nMOTIF_ABLATION_SPECS=(\"PRE|UGUA[A|U|C]AUA\")\n"
+        "setup_transcriptml_env() { :; }\n"
+        'transcriptml() { printf "%s\\n" "$@"; }\n'
+    )
+    (work / "sherlock_config.sh").write_text(edited_cfg, encoding="utf-8")
+
+    res = subprocess.run(
+        ["bash", str(work / "motif_ablation_all_folds.sh"), "--exp", "saluki_v3"],
+        cwd=tmp_path,
+        env=_clean_env(),
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, res.stderr
+    args = res.stdout.splitlines()
+    assert f"{custom_run_root}/experiments/saluki_v3/cv10/fold0/model/best.pt" in args
+    assert f"{custom_run_root}/experiments/saluki_v3/interpret/motif_ablation/PRE/fold0" in args
+    assert args[args.index("--dataset") + 1] == str(shared_all_seqs)
+
+
+def test_all_scripts_syntax_akundaje_partition_and_submit_mkdir():
+    sh_files = sorted(SCRIPTS.rglob("*.sh"))
+    assert sh_files
+    for sh_file in sh_files:
+        subprocess.run(["bash", "-n", str(sh_file)], check=True)
+        text = sh_file.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if line.startswith("#SBATCH --partition="):
+                partitions = {p.strip() for p in line.split("=", 1)[1].split(",")}
+                assert "gpu" not in partitions, f"{sh_file} still requests gpu partition: {line}"
+        if sh_file.name.startswith("submit_"):
+            assert re.search(r"mkdir\s+-p\b[^\n]*\bslurm_output\b", text), (
+                f"{sh_file} is missing mkdir -p ... slurm_output"
+            )
+
+    expected_models = {
+        "example_train_config.json": "saluki_exact",
+        "example_convolution_universe_train_config.json": "convolution_universe",
+        "example_saluki_v3_train_config.json": "saluki_denovo_motif",
+    }
+    for fname, model_name in expected_models.items():
+        payload = json.loads((SCRIPTS / fname).read_text(encoding="utf-8"))
+        assert payload["model"]["name"] == model_name
+        assert payload["monitor"] == ["val_loss", "val_pearson"]

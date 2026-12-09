@@ -34,6 +34,7 @@ if [[ -n "${CODON_ISM_MAX_CONCURRENT:-}" ]]; then
   ARRAY_SPEC="${ARRAY_SPEC}%${CODON_ISM_MAX_CONCURRENT}"
 fi
 
+mkdir -p slurm_output
 sbatch \
   --array="${ARRAY_SPEC}" \
   --export=ALL,CODON_ISM_SHARDS_PER_FOLD="${CODON_ISM_SHARDS_PER_FOLD}" \

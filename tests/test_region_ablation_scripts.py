@@ -32,7 +32,7 @@ def shell_jobs(tmp_path):
 
 def invoke(shell_jobs, script, **updates):
     path, env = shell_jobs
-    return subprocess.run(["bash", str(path / script)], env={**env, **updates},
+    return subprocess.run(["bash", str(path / script)], cwd=path, env={**env, **updates},
                           text=True, capture_output=True)
 
 
@@ -44,6 +44,8 @@ def test_all_and_custom_fold_arguments(shell_jobs):
     assert args[0] == "region-ablation"
     assert args[args.index("--checkpoint") + 1] == "/models with spaces/fold2/model/best.pt"
     assert args[args.index("--families") + 1] == "all"
+    assert args[args.index("--backend") + 1] == "transcriptml"
+    assert args[args.index("--mutation-batch-size") + 1] == "128"
     assert args[args.index("--junction-densities") + 1] == "0,2"
     assert args[args.index("--junction-density-quantiles") + 1] == "0.1,0.5"
     assert args[args.index("--out-dir") + 1] == "/results/region_ablation/fold2"

@@ -1,0 +1,66 @@
+{
+  "dataset": "SCRIPT_OVERWRITES_THIS_FROM_DATASET_DIR",
+  "output_dir": "SCRIPT_OVERWRITES_THIS_OUTPUT_DIR",
+  "model": {
+    "name": "saluki_denovo_motif",
+    "params": {
+      "seq_depth": 6,
+      "filters": 64,
+      "kernel_size": 5,
+      "num_layers": 5,
+      "pooling": "max",
+      "dropout": 0.15,
+      "augment_shift": 3,
+      "ln_epsilon": 0.007,
+      "keras_bn_momentum": 0.9,
+      "bn_eps": 0.001,
+      "head_layernorm": true,
+      "use_optimal_head": true,
+      "use_optimal_backbone": false,
+      "spatial_dropout": false,
+      "gate_mode": "none",
+      "motif_channels": 64,
+      "stem_kernels": [5, 7, 9],
+      "compose_kernel_size": 3,
+      "context_dilation": 0,
+      "scanner_dropout": 0.15,
+      "min_threshold": 0.85,
+      "init_threshold": 1.4,
+      "pool_scale": 10.0,
+      "pool_mode": "sum_max",
+      "motif_feat_dropout": 0.25,
+      "motif_lr_mult": 1.5,
+      "motif_weight_decay": 0.001,
+      "trunk_aux_weight": 1.0,
+      "decouple_trunk_grad": true,
+      "diversity_weight": 0.05,
+      "l1_readout_weight": 5e-05,
+      "l2_readout_weight": 0.005,
+      "warmup_start_epoch": 10,
+      "warmup_end_epoch": 28
+    }
+  },
+  "batch_size": 64,
+  "epochs": 250,
+  "learning_rate": 0.0001,
+  "weight_decay": 0.0,
+  "optimizer": "adamw",
+  "gradient_clip_norm": 0.5,
+  "patience": 10,
+  "monitor": [
+    "val_loss",
+    "val_pearson"
+  ],
+  "lr_scheduler": {
+    "name": "cosine",
+    "min_lr": 1e-05
+  },
+  "loss": {
+    "name": "mse"
+  },
+  "device": "auto",
+  "num_workers": 0,
+  "mmap_mode": "r",
+  "seed": 42,
+  "debug_epoch_predictions": false
+}

@@ -14,4 +14,5 @@ parse_workflow_args "$@"
 require_no_positional_args
 prepare_train_submission "${CV_ROOT}"
 
+mkdir -p slurm_output
 sbatch --array=0-$((N_FOLDS - 1)) "${SCRIPT_DIR}/train_eval_cv_fold.sh"

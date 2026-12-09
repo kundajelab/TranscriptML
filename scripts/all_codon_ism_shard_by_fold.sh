@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --partition=akundaje,gpu
+#SBATCH --partition=akundaje
 #SBATCH --job-name=tml_all_codon_ism_shard
 #SBATCH --cpus-per-task=4
 #SBATCH --gpus=1

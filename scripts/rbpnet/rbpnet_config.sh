@@ -9,6 +9,45 @@
 _RBPNET_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_CONFIG_DIR="${SCRIPT_CONFIG_DIR:-${_RBPNET_SCRIPT_DIR}}"
 
+_record_cli_lock() {
+  local var_name
+  for var_name in "$@"; do
+    case " ${TRANSCRIPTML_CLI_LOCKED_VARS:-} " in
+      *" ${var_name} "*) ;;
+      *) TRANSCRIPTML_CLI_LOCKED_VARS="${TRANSCRIPTML_CLI_LOCKED_VARS:+${TRANSCRIPTML_CLI_LOCKED_VARS} }${var_name}" ;;
+    esac
+  done
+}
+
+_source_run_config_with_locks() {
+  local cfg_path="$1"
+  local -a _locked_names=()
+  local -a _locked_vals=()
+  local -a _locked_is_set=()
+  local _v _i
+  if [[ -n "${TRANSCRIPTML_CLI_LOCKED_VARS:-}" ]]; then
+    read -r -a _locked_names <<< "${TRANSCRIPTML_CLI_LOCKED_VARS}"
+    for _v in "${_locked_names[@]}"; do
+      if [[ -n "${!_v+x}" ]]; then
+        _locked_is_set+=("1")
+        _locked_vals+=("${!_v}")
+      else
+        _locked_is_set+=("0")
+        _locked_vals+=("")
+      fi
+    done
+  fi
+  source "${cfg_path}"
+  for ((_i = 0; _i < ${#_locked_names[@]}; _i++)); do
+    _v="${_locked_names[$_i]}"
+    if [[ "${_locked_is_set[$_i]}" == "1" ]]; then
+      printf -v "${_v}" '%s' "${_locked_vals[$_i]}"
+    else
+      unset "${_v}"
+    fi
+  done
+}
+
 # Advanced option: source another shell config before applying defaults below.
 if [[ -n "${TRANSCRIPTML_RUN_CONFIG:-}" ]]; then
   if [[ ! -f "${TRANSCRIPTML_RUN_CONFIG}" ]]; then
@@ -17,7 +56,7 @@ if [[ -n "${TRANSCRIPTML_RUN_CONFIG:-}" ]]; then
   fi
   TRANSCRIPTML_RUN_CONFIG_DIR="$(cd "$(dirname "${TRANSCRIPTML_RUN_CONFIG}")" && pwd)"
   TRANSCRIPTML_RUN_CONFIG="${TRANSCRIPTML_RUN_CONFIG_DIR}/$(basename "${TRANSCRIPTML_RUN_CONFIG}")"
-  source "${TRANSCRIPTML_RUN_CONFIG}"
+  _source_run_config_with_locks "${TRANSCRIPTML_RUN_CONFIG}"
 else
   TRANSCRIPTML_RUN_CONFIG_DIR=""
 fi
@@ -64,7 +103,8 @@ _PRE_EVAL_ROOT="${EVAL_ROOT:-}"
 _PRE_BASE_TRAIN_CONFIG="${BASE_TRAIN_CONFIG:-}"
 
 RUN_NAME="${RUN_NAME:-RBPNet_eCLIP}"
-RUN_ROOT="${RUN_ROOT:-/scratch/users/${USER:-user}/TranscriptML/${RUN_NAME}}"
+RUN_PARENT_DIR="${RUN_PARENT_DIR:-${SCRATCH:-/scratch/users/${USER:-user}}/TranscriptML}"
+RUN_ROOT="${RUN_ROOT:-${RUN_PARENT_DIR}/${RUN_NAME}}"
 PROCESSED_DIR="${PROCESSED_DIR:-${RUN_ROOT}/processed/eclip}"
 WINDOW_PREFIX="${WINDOW_PREFIX:-${RUN_ROOT}/windows/windows_100nt}"
 SELECTION_PREFIX="${SELECTION_PREFIX:-${RUN_ROOT}/selection/selected_regions}"
@@ -132,6 +172,7 @@ EVAL_REPRESENTATIVE_PER_TIER="${EVAL_REPRESENTATIVE_PER_TIER:-3}"
 EVAL_REPRESENTATIVE_MIN_PROFILE_COUNT="${EVAL_REPRESENTATIVE_MIN_PROFILE_COUNT:-10}"
 
 _WORKFLOW_INITIAL_PWD="${PWD}"
+_INITIAL_RUN_NAME="${RUN_NAME}"
 _DEFAULT_RUN_ROOT="${RUN_ROOT}"
 _DEFAULT_PROCESSED_DIR="${PROCESSED_DIR}"
 _DEFAULT_WINDOW_PREFIX="${WINDOW_PREFIX}"
@@ -176,27 +217,38 @@ _workflow_abspath() {
 }
 
 _resolve_workflow_paths() {
-  if [[ "${_CLI_SET_RUN_ROOT}" == "0" ]] && { [[ "${_CLI_SET_RUN_NAME}" == "1" ]] || [[ -z "${_PRE_RUN_ROOT}" && "${RUN_ROOT}" == "${_DEFAULT_RUN_ROOT}" ]]; }; then
-    RUN_ROOT="/scratch/users/${USER:-user}/TranscriptML/${RUN_NAME}"
+  if [[ "${_CLI_SET_RUN_ROOT}" == "0" ]] && { [[ "${_CLI_SET_RUN_NAME}" == "1" ]] || [[ -z "${_PRE_RUN_ROOT}" && "${RUN_NAME}" != "${_INITIAL_RUN_NAME}" ]]; }; then
+    if [[ "${_DEFAULT_RUN_ROOT}" == */"${_INITIAL_RUN_NAME}" ]]; then
+      RUN_ROOT="${_DEFAULT_RUN_ROOT%/"${_INITIAL_RUN_NAME}"}/${RUN_NAME}"
+    else
+      RUN_ROOT="${RUN_PARENT_DIR}/${RUN_NAME}"
+    fi
+    _record_cli_lock RUN_ROOT
   fi
   if [[ "${_CLI_SET_PROCESSED_DIR}" == "0" ]] && { [[ "${_CLI_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_PROCESSED_DIR}" && "${PROCESSED_DIR}" == "${_DEFAULT_PROCESSED_DIR}" ]]; }; then
     PROCESSED_DIR="${RUN_ROOT}/processed/eclip"
+    if [[ "${_CLI_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock PROCESSED_DIR; fi
   fi
   if [[ "${_CLI_SET_WINDOW_PREFIX}" == "0" ]] && { [[ "${_CLI_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_WINDOW_PREFIX}" && "${WINDOW_PREFIX}" == "${_DEFAULT_WINDOW_PREFIX}" ]]; }; then
     WINDOW_PREFIX="${RUN_ROOT}/windows/windows_100nt"
+    if [[ "${_CLI_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock WINDOW_PREFIX; fi
   fi
   if [[ "${_CLI_SET_SELECTION_PREFIX}" == "0" ]] && { [[ "${_CLI_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_SELECTION_PREFIX}" && "${SELECTION_PREFIX}" == "${_DEFAULT_SELECTION_PREFIX}" ]]; }; then
     SELECTION_PREFIX="${RUN_ROOT}/selection/selected_regions"
+    if [[ "${_CLI_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock SELECTION_PREFIX; fi
   fi
   if [[ "${_CLI_SET_BUNDLE_DIR}" == "0" ]] && { [[ "${_CLI_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_BUNDLE_DIR}" && "${BUNDLE_DIR}" == "${_DEFAULT_BUNDLE_DIR}" ]]; }; then
     BUNDLE_DIR="${RUN_ROOT}/data/rbpnet"
+    if [[ "${_CLI_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock BUNDLE_DIR DATASET_DIR; fi
   fi
   DATASET_DIR="${BUNDLE_DIR}"
   if [[ "${_CLI_SET_CV_PLAN}" == "0" ]] && { [[ "${_CLI_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_CV_PLAN}" && "${CV_PLAN}" == "${_DEFAULT_CV_PLAN}" ]]; }; then
     CV_PLAN="${RUN_ROOT}/cv/cv5_chromosomes.json"
+    if [[ "${_CLI_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock CV_PLAN; fi
   fi
   if [[ "${_CLI_SET_EXPERIMENTS_DIR}" == "0" ]] && { [[ "${_CLI_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_EXPERIMENTS_DIR}" && "${EXPERIMENTS_DIR}" == "${_DEFAULT_EXPERIMENTS_DIR}" ]]; }; then
     EXPERIMENTS_DIR="${RUN_ROOT}/experiments"
+    if [[ "${_CLI_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock EXPERIMENTS_DIR; fi
   fi
   if [[ "${_CLI_SET_EXP_ROOT}" == "0" ]] && { [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_EXP_ROOT}" && "${EXP_ROOT}" == "${_DEFAULT_EXP_ROOT}" ]]; }; then
     if [[ -n "${EXP_NAME}" ]]; then
@@ -204,12 +256,15 @@ _resolve_workflow_paths() {
     else
       EXP_ROOT="${RUN_ROOT}"
     fi
+    if [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock EXP_ROOT; fi
   fi
   if [[ "${_CLI_SET_CV_ROOT}" == "0" ]] && { [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_CV_ROOT}" && "${CV_ROOT}" == "${_DEFAULT_CV_ROOT}" ]]; }; then
     CV_ROOT="${EXP_ROOT}/cv"
+    if [[ "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock CV_ROOT; fi
   fi
   if [[ "${_CLI_SET_EVAL_ROOT}" == "0" ]] && { [[ "${_CLI_SET_CV_ROOT}" == "1" || "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]] || [[ -z "${_PRE_EVAL_ROOT}" && "${EVAL_ROOT}" == "${_DEFAULT_EVAL_ROOT}" ]]; }; then
     EVAL_ROOT="${CV_ROOT}/evaluation"
+    if [[ "${_CLI_SET_CV_ROOT}" == "1" || "${_CLI_EXP_OR_ROOT_CHANGED}" == "1" ]]; then _record_cli_lock EVAL_ROOT; fi
   fi
 }
 
@@ -277,31 +332,37 @@ parse_workflow_args() {
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EXP_NAME="$1"; shift
         _CLI_SET_EXP_NAME=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock EXP_NAME
         ;;
       --exp-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EXP_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_EXP_ROOT=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock EXP_ROOT
         ;;
       --experiments-dir)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EXPERIMENTS_DIR="$(_workflow_abspath "$1")"; shift
         _CLI_SET_EXPERIMENTS_DIR=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock EXPERIMENTS_DIR
         ;;
       -r|--run-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         RUN_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_RUN_ROOT=1; _CLI_ROOT_CHANGED=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock RUN_ROOT
         ;;
       --run-name)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         RUN_NAME="$1"; shift
         _CLI_SET_RUN_NAME=1; _CLI_ROOT_CHANGED=1; _CLI_EXP_OR_ROOT_CHANGED=1; _CLI_CHANGED=1
+        _record_cli_lock RUN_NAME
         ;;
       -c|--train-config|--base-config)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         BASE_TRAIN_CONFIG="$(_workflow_abspath "$1")"; shift
         _CLI_SET_BASE_TRAIN_CONFIG=1; _CLI_CHANGED=1
+        _record_cli_lock BASE_TRAIN_CONFIG
         ;;
       -d|--dataset|--dataset-dir|--bundle-dir)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
@@ -309,66 +370,79 @@ parse_workflow_args() {
         DATASET_DIR="${BUNDLE_DIR}"
         shift
         _CLI_SET_BUNDLE_DIR=1; _CLI_CHANGED=1
+        _record_cli_lock BUNDLE_DIR DATASET_DIR
         ;;
       --processed-dir)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         PROCESSED_DIR="$(_workflow_abspath "$1")"; shift
         _CLI_SET_PROCESSED_DIR=1; _CLI_CHANGED=1
+        _record_cli_lock PROCESSED_DIR
         ;;
       --window-prefix)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         WINDOW_PREFIX="$(_workflow_abspath "$1")"; shift
         _CLI_SET_WINDOW_PREFIX=1; _CLI_CHANGED=1
+        _record_cli_lock WINDOW_PREFIX
         ;;
       --selection-prefix)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         SELECTION_PREFIX="$(_workflow_abspath "$1")"; shift
         _CLI_SET_SELECTION_PREFIX=1; _CLI_CHANGED=1
+        _record_cli_lock SELECTION_PREFIX
         ;;
       --cv-plan)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         CV_PLAN="$(_workflow_abspath "$1")"; shift
         _CLI_SET_CV_PLAN=1; _CLI_CHANGED=1
+        _record_cli_lock CV_PLAN
         ;;
       --cv-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         CV_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_CV_ROOT=1; _CLI_CHANGED=1
+        _record_cli_lock CV_ROOT
         ;;
       --eval-root)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EVAL_ROOT="$(_workflow_abspath "$1")"; shift
         _CLI_SET_EVAL_ROOT=1; _CLI_CHANGED=1
+        _record_cli_lock EVAL_ROOT
         ;;
       --eval-split)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EVAL_SPLIT="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock EVAL_SPLIT
         ;;
       --eval-checkpoint-name|--checkpoint-name)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         EVAL_CHECKPOINT_NAME="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock EVAL_CHECKPOINT_NAME
         ;;
       --n-folds)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         N_FOLDS="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock N_FOLDS
         ;;
       --gtf)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         GTF="$(_workflow_abspath "$1")"; shift
         _CLI_CHANGED=1
+        _record_cli_lock GTF
         ;;
       --fasta|--genome-fasta)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         GENOME_FASTA="$(_workflow_abspath "$1")"; shift
         _CLI_CHANGED=1
+        _record_cli_lock GENOME_FASTA
         ;;
       --sminput-bam)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
         SMINPUT_BAM="$1"; shift
         _CLI_CHANGED=1
+        _record_cli_lock SMINPUT_BAM
         ;;
       --ip-bam)
         if (( $# == 0 )); then echo "Missing value for ${arg}" >&2; return 2; fi
@@ -386,7 +460,13 @@ parse_workflow_args() {
           echo "TRANSCRIPTML_RUN_CONFIG does not exist: ${TRANSCRIPTML_RUN_CONFIG}" >&2
           return 1
         fi
-        source "${TRANSCRIPTML_RUN_CONFIG}"
+        local _before_cfg_run_root="${RUN_ROOT}"
+        _source_run_config_with_locks "${TRANSCRIPTML_RUN_CONFIG}"
+        if [[ "${RUN_ROOT}" != "${_before_cfg_run_root}" ]]; then
+          _PRE_RUN_ROOT="${RUN_ROOT}"
+          _CLI_ROOT_CHANGED=1
+          _CLI_EXP_OR_ROOT_CHANGED=1
+        fi
         _CLI_CHANGED=1
         ;;
       -s|--set)
@@ -404,8 +484,9 @@ parse_workflow_args() {
         fi
         printf -v "${key}" '%s' "${val}"
         printf -v "_CLI_SET_${key}" '%s' "1"
+        _record_cli_lock "${key}"
         case "${key}" in
-          RUN_NAME|RUN_ROOT)
+          RUN_NAME|RUN_ROOT|RUN_PARENT_DIR)
             _CLI_ROOT_CHANGED=1
             _CLI_EXP_OR_ROOT_CHANGED=1
             ;;
@@ -415,9 +496,11 @@ parse_workflow_args() {
           DATASET_DIR)
             BUNDLE_DIR="${val}"
             _CLI_SET_BUNDLE_DIR=1
+            _record_cli_lock BUNDLE_DIR
             ;;
           BUNDLE_DIR)
             DATASET_DIR="${val}"
+            _record_cli_lock DATASET_DIR
             ;;
         esac
         _CLI_CHANGED=1
@@ -491,11 +574,12 @@ prepare_code_snapshot() {
 
 export_workflow_env() {
   prepare_code_snapshot
+  export TRANSCRIPTML_CLI_LOCKED_VARS="${TRANSCRIPTML_CLI_LOCKED_VARS:-}"
   export RUNTIME_BACKEND APPTAINER_IMAGE TRANSCRIPTML_SRC_TAR CODE_SNAPSHOT_ENABLED REQUIRE_CODE_SNAPSHOT
   export STAGE_SIF_TO_LSCRATCH STAGE_DATASET_TO_LSCRATCH JOB_START_JITTER_MAX
   export CONDA_ENV SHERLOCK_CONDA_ROOT TRANSCRIPTML_REPO TRANSCRIPTML_RUN_CONFIG
   export GENOME_FASTA GTF SMINPUT_BAM
-  export RUN_NAME RUN_ROOT PROCESSED_DIR WINDOW_PREFIX SELECTION_PREFIX BUNDLE_DIR DATASET_DIR CV_PLAN
+  export RUN_NAME RUN_PARENT_DIR RUN_ROOT PROCESSED_DIR WINDOW_PREFIX SELECTION_PREFIX BUNDLE_DIR DATASET_DIR CV_PLAN
   export EXP_NAME EXPERIMENTS_DIR EXP_ROOT CV_ROOT EVAL_ROOT
   export COORDINATE_SPACE READ1_RNA_STRAND MIN_MAPQ SIGNAL_COMPRESSION SIGNAL_COMPRESSION_LEVEL OVERWRITE
   export WINDOW_SIZE WINDOW_STRIDE MIN_SMINPUT_TPM REGION_TYPES DISCARD_MIXED ONLY_MIXED SELECTION_STRATEGY
@@ -529,6 +613,7 @@ prepare_train_submission() {
     cp "${BASE_TRAIN_CONFIG}" "${snapshot_cfg}"
   fi
   BASE_TRAIN_CONFIG="${snapshot_cfg}"
+  _record_cli_lock BASE_TRAIN_CONFIG
   export_workflow_env
 }
 

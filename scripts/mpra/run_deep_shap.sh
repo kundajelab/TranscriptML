@@ -4,7 +4,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --gpus=1
 #SBATCH --mem=32G
-#SBATCH --time=2-00:00:00
+#SBATCH --time=04:00:00
 #SBATCH -C GPU_MEM:48GB
 #SBATCH --output=slurm_output/%x_%A_%a.out
 #SBATCH --error=slurm_output/%x_%A_%a.err
